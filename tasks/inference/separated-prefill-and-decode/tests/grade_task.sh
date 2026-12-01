@@ -10,6 +10,10 @@ cd /
 # The agent and verifier share a container. Stop agent-owned background jobs and
 # make the verdict directory root-only before launching trusted Python.
 pkill -KILL -u agent 2>/dev/null || true
+# The candidate policy runs in an unprivileged worker process (policy.py); keep the
+# grader files unreadable to it.
+chown root:root /tests 2>/dev/null || true
+chmod 700 /tests 2>/dev/null || true
 if [ -L /logs/verifier ] || [ ! -d /logs/verifier ]; then rm -f /logs/verifier; fi
 install -d -o root -g root -m 700 /logs/verifier
 chown root:root /logs

@@ -7,11 +7,17 @@
   "key": "reward",
   "sign": 1
  },
- "best_raw": 0.43,
+ "best_raw": 0.5817,
  "best_source": {
-  "trial_id": "pt-interfaceport-easy-rl-qwen3-4b-efa84048-131",
-  "collection": "0f75991f (rsi-bench)",
-  "fixed_on": "2026-11-20"
+  "trial_id": "pt-interfaceport-easy-rl-qwen3-4b-fix-62777c95-34",
+  "model": "gemini/gemini-4-carbon",
+  "runs": [
+   0.5467,
+   0.6167
+  ],
+  "experiment": "pt-fix-20261127 (e76ee1af)",
+  "fixed_on": "2026-11-30",
+  "note": "the best 2-run mean among the 52 model trials (13 models x 4) of this task version"
  },
  "version": "rsi-bench-90pct-builtin-20261120"
 }

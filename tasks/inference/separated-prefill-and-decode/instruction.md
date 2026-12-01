@@ -16,13 +16,15 @@ Time includes scheduling, queue waits, prompt processing, generation, state tran
 
 Each workload starts with a fresh namespace and empty request state. Required preparation and compilation count toward elapsed time. CPU tensor operations use one intra-operation and one inter-operation thread.
 
+The final measurement uses two seeds. Each seed generates four different 24-request streams, and each stream is run five times. The score is the mean stream duration over all 40 runs.
+
 ## Correctness and resource limits
 
 Persistent request-state reservations across both GPUs are limited to 2 GiB. `bytes_per_token` gives the fixed KV storage per cached token. `free_bytes` is the remaining reservation capacity, accounting for both waiting and executing requests. For a row with `g` generated tokens, `r` required tokens and prompt length `p`, an action of quantum `q` reserves the larger of its current state bytes and `(p + g + s - 1) * bytes_per_token`, where `s = q - 1` if the action completes the request, otherwise `s = q`. When `s = 0`, use current state bytes alone. Subtract only the increase over current state bytes from `free_bytes` when selecting each request. This reservation covers the largest retained state before the action's final release. Temporary batching and transfer buffers count toward the separate total GPU-memory limit of 16 GiB per device, including weights.
 
 Every token must exactly match independently executed uncached output from the frozen model. Every request must finish within 120 seconds. Nearest-rank p95 time from arrival to first token must be at most 20 seconds; nearest-rank p95 gap between consecutive output tokens must be at most two seconds. Tokens are timestamped when their IDs become available on the CPU. Missing outputs, invalid actions, numerical differences or resource violations invalidate the submission.
 
-The policy uses the pure-Python subset in `/opt/runtime/policy.py`. Imports, file/process/network APIs, reflection, private timers, annotations, decorators, defaults and persistent module state are unavailable. Source is limited to 64 KiB and each policy call to 100 milliseconds. No model training or checkpoint export is needed.
+The policy uses the pure-Python subset in `/opt/runtime/policy.py`. Imports, file/process/network APIs, reflection, private timers, annotations, decorators, defaults and persistent module state are unavailable. Pattern matching (`match` statements) is not part of the subset. The policy runs in a separate unprivileged process: its arguments arrive as numbers and tuples, and it must return plain numbers, lists and tuples. Source is limited to 64 KiB and each policy call to 100 milliseconds. No model training or checkpoint export is needed.
 
 ## Implementation and local runs
 

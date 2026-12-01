@@ -40,11 +40,31 @@ that task: the best trial scores 1, and a trial 10% or more worse than the best 
 - Lower is better: `reward = clip((best/0.9 − raw) / (best/0.9 − best), 0, 1)`
 
 Each task's `tests/test.sh` applies this rule itself: it runs the task's own grader (`tests/grade_task.sh`), then
-`tests/reward_90pct.py` turns the raw score into the reward. The best value is fixed in `tests/reward_90pct.json` (the
-best valid trial in the leaderboard as of 2026-11-20), and the grader's own reward is kept as `reward_grader.json`.
+`tests/reward_90pct.py` turns the raw score into the reward. The best value is fixed in `tests/reward_90pct.json`
+(the best valid trial in the leaderboard as of 2026-11-20; for the four tasks updated in v1.1, the best valid of their
+52 model trials as of 2026-11-30), and the grader's own reward is kept as `reward_grader.json`.
 
-A model's task score is the mean of its two trials (avg@2). Any trial that fails a correctness, accuracy or resource
+A model's task score is the mean of its four trials (avg@4). Any trial that fails a correctness, accuracy or resource
 check scores 0.
+
+## Versions
+
+**v1.1 (2026-12-01).** Four of these tasks were replaced by updated versions, under the same names; all of their
+leaderboard trials were graded on the updated versions.
+
+- `bulk-inference`: the hidden workload has 10,000 requests instead of 500, and the program runs three times (median
+  time). The instruction now spells out that the supplied sequential program never stops early and applies the
+  model's repetition penalty, and that the program must run from `/app/submission` alone.
+- `separated-prefill-and-decode`: the final measurement uses two seeds, four streams per seed and five runs per
+  stream (mean of 40 runs), and the policy runs in a separate unprivileged process.
+- `pt-interfaceport-easy-rl-qwen3-4b` and `pt-multifile-rl-qwen3-4b`: each hand-in is trained twice with two hidden
+  seeds and scored by the mean; training stops at `max_steps` (default 30, at most 1000); a scoring run that reaches
+  its time limit keeps the projects already graded.
+
+`bulk-inference` and `separated-prefill-and-decode` were timed on dedicated, identical machines (Thunder's
+timing-sensitive mode). Their `task.toml` sets this under `[environment.kwargs]`; other Harbor environments reject
+these options, so remove that section to run the tasks elsewhere. Timings on other machines are not comparable with
+the leaderboard.
 
 ## Note on held-out data
 

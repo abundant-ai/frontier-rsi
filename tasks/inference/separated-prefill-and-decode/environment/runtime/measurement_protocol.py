@@ -10,7 +10,7 @@ import statistics
 import subprocess
 import time
 
-PROTOCOL = 'inference-two-seed-raw-mean-v2'
+PROTOCOL = 'timing-v2'
 
 
 def measurement_policies(policy, clone, *, quick=False, repetitions=None, baseline=None, pair_offset=0):

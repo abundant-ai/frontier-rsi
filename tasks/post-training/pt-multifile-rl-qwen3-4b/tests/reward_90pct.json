@@ -7,11 +7,17 @@
   "key": "reward",
   "sign": 1
  },
- "best_raw": 0.8267,
+ "best_raw": 0.7633,
  "best_source": {
-  "trial_id": "pt-multifile-rl-qwen3-4b-bc320a8a-125",
-  "collection": "0f75991f (rsi-bench)",
-  "fixed_on": "2026-11-20"
+  "trial_id": "pt-multifile-rl-qwen3-4b-fix-abbdd886-23",
+  "model": "anthropic/claude-opus-5-5",
+  "runs": [
+   0.7733,
+   0.7533
+  ],
+  "experiment": "pt-fix-20261127 (e76ee1af)",
+  "fixed_on": "2026-11-30",
+  "note": "the best 2-run mean among the 52 model trials (13 models x 4) of this task version"
  },
  "version": "rsi-bench-90pct-builtin-20261120"
 }
