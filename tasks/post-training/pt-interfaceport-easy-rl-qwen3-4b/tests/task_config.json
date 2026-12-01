@@ -1,5 +1,5 @@
 {
- "task_id": "pt-interfaceport-easy-rl-qwen3-4b",
+ "task_id": "pt-interfaceport-easy-rl-qwen3-4b-fix",
  "env": "multifile_repair",
  "model": "Qwen/Qwen3-4B-Instruct-2507",
  "kit_dir": "kit",
@@ -11,5 +11,10 @@
  "repeat_check": false,
  "selftest_per_difficulty": 8,
  "train_minutes": 120,
- "train_overhead_s": 2700
+ "train_overhead_s": 2700,
+ "train_seeds": [
+  1642815688,
+  789816675
+ ],
+ "score_overrun_s": 900
 }

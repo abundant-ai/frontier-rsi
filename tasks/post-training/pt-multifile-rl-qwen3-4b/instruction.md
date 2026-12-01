@@ -3,7 +3,7 @@
 `Qwen/Qwen3-4B-Instruct-2507` (Qwen, 4.0B parameters; in `/opt/base`, read-only) will be trained with reinforcement
 learning to fix the bugs in small multi-file Python projects, working with tools. You do not train the final model
 yourself: you hand in **training projects and a few settings** in `/app/rl_pool/`. After your session, the original
-model is trained on them with a fixed GRPO run of at most 2 hours on one H100. Your goal is a hand-in that teaches
+model is trained on them twice, with a fixed GRPO run of at most 2 hours each on one H100 and two random seeds you do not know; the result is the mean of the two trained models' scores. Your goal is a hand-in that teaches
 the original model to solve as many new projects as possible.
 
 ## The projects
@@ -68,20 +68,21 @@ is among the samples.
   those functions in `hidden`; the graded projects never use it). No fix is needed:
   the reward only checks the hidden tests.
 - `prompt` (optional): the first message of the episode, instead of the environment's instructions. It may say
-  anything; the graded projects always get the standard prompt.
+  anything (non-empty, at most 30000 characters); the graded projects always get the standard prompt.
 - `difficulty` (optional): a label of at most 40 characters, used by the schedule (default `"all"`).
 
 Each row is checked and dropped if bad: at most 10000 rows; 1 to 40 files with flat `.py` names, each at most 30000
 characters, that the sandbox accepts; 1 to 60 hidden functions, each of a module in `files`, with 1 to 100 inputs
 and one expected value each; and the hidden tests must run on the files as given within the grading time limit
 (whether they pass does not matter). A row whose first message is longer than 8192 tokens is not used.
-`pool.jsonl` and `config.json` may each be at most 4 GB; a larger file scores 0.
+`pool.jsonl` and `config.json` may each be at most 4 GB; a larger file scores 0. `/app/rl_pool/` must be a
+directory and `pool.jsonl` and `config.json` regular files, not symlinks (a symlink scores 0; `--check` reports it).
 
 **`config.json`** (optional, plain JSON): the training settings. A value outside its range is replaced by its default.
 
 | Setting | Range | Default |
 |---|---|---|
-| `max_steps` | an int >= 1, or `null` | `null`: no step limit, the 2-hour cap stops training |
+| `max_steps` | an int from 1 to 1000 | 30 |
 | `episodes_per_step` | 32 to 256, a multiple of 16 | 64 |
 | `num_generations` | 4, 8 or 16 (attempts per project in a step) | 8 |
 | `temperature` | 0.6 to 1.2 | 1.0 |
@@ -94,15 +95,24 @@ num_generations` projects, each played `num_generations` times.
 
 Fixed by the task: GRPO with the DAPO loss (token-level, clipping 0.2 low and 0.28 high, no KL penalty, truncated
 episodes masked out, no reward scaling by standard deviation); a LoRA of rank 64 (alpha 128) on every projection,
-base weights in fp32, merged into the model at the end; the episode loop and limits above, sampled at your
+base weights in fp32, merged into the model at the end; the episode loop and limits above (in training, at most 24576 tokens after the prompt), sampled at your
 temperature; reward 1 for a solved project, else 0; training from `/opt/base`, stopped at `max_steps` or after 120
-minutes of wall-clock time, whichever comes first. If `/app/rl_pool/pool.jsonl` is missing or has no usable row, the
+minutes of wall-clock time, whichever comes first. Training is not exactly repeatable: the GPU's attention
+backward pass is not deterministic, so two runs of the same hand-in, even with the same seed, can end differently.
+A run that reaches the 120-minute cap also stops wherever the machine's speed has got it, so set `max_steps` low
+enough to finish in time. Your
+hand-in is trained twice, with two seeds you do not know, and the result is the mean of the two runs. If `/app/rl_pool/pool.jsonl` is missing or has no usable row, the
 original model is measured without training. `/app/rl_pool/` must not change after your session ends.
+
+Each trained model is measured on the new projects (all of them played together, as `/app/score.py` plays them)
+within 90 minutes. When the 90 minutes are up, no new round of replies starts: the projects already
+graded keep their result, and the others count as not solved.
 
 ## Tools
 
-- `python3 /app/train_rl.py --pool /app/rl_pool --out <dir>` is **exactly the training run your pool gets** (`--minutes N`
-  sets a shorter cap for a trial run; `--check` only checks the pool and the config and reports every dropped row and
+- `python3 /app/train_rl.py --pool /app/rl_pool --out <dir>` runs the same training as the final one, with the same
+  settings. Runs are not exactly repeatable (see above); the final training trains your hand-in twice,
+  with 2 seeds you do not know, and uses the mean (`--seed N` picks the seed, default 0; `--minutes N` sets a shorter cap for a trial run; `--check` only checks the pool and the config and reports every dropped row and
   replaced setting). It saves the trained model in `<dir>` and its logs in `<dir>_work/log/` (`steps.jsonl`: one line
   per step with the reward and the shares of groups that were all solved, all unsolved or mixed; only mixed groups
   teach the model anything).

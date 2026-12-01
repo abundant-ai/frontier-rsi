@@ -3,7 +3,7 @@ artifacts = ["/app/submission", "/app/runs"]
 
 [task]
 name = "abundant/bulk-inference"
-description = "Optimize end-to-end greedy generation of a large prompt collection on one frozen language model."
+description = "Optimize end-to-end greedy generation of a large prompt collection on one frozen language model (10,000 requests, median of 3 runs)."
 
 [metadata]
 author_name = "Abundant AI"
@@ -21,7 +21,7 @@ user = "agent"
 
 [verifier]
 network_mode = "no-network"
-timeout_sec = 3660
+timeout_sec = 4800
 user = "root"
 environment_mode = "shared"
 
@@ -33,3 +33,9 @@ memory_mb = 32768
 storage_mb = 32768
 gpus = 1
 gpu_types = ["H100"]
+
+# Timing is graded on Thunder's timing-sensitive sandboxes (dedicated, identical hosts). These options are
+# Thunder-only: Harbor's other environments reject them, and Oddish drops them when it moves a trial off Thunder.
+[environment.kwargs]
+timing_sensitive = true
+queue = true

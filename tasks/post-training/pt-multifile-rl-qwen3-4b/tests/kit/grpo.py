@@ -460,7 +460,7 @@ def main():
                                   "close": staticmethod(lambda: None)})
     else:
         schedule = RemoteSchedule(a.schedule_cmd, log_dir / "schedule.log")
-    stats = {"fallback_batches": 0, "fallback_errors": [], "gen_tokens": 0, "stop": "budget", "check_timeouts": 0,
+    stats = {"fallback_batches": 0, "fallback_errors": [], "gen_tokens": 0, "stop": "max_steps", "check_timeouts": 0,
              "no_signal_warning": None, "checkpoints": []}
     guard = SignalGuard(stop=a.stop_if_no_signal)
     killed = []
@@ -566,6 +566,8 @@ def main():
                 stats["checkpoints"].append(out_k)
                 print(f"saved {out_k}", flush=True)
             if state.elapsed_s > state.budget_s - min(300.0, max(60.0, 0.1 * state.budget_s)):   # leave room to save
+                if st.global_step < a.max_steps:
+                    stats["stop"] = "budget"
                 control.should_training_stop = True
             if a.token_cap and stats["gen_tokens"] >= a.token_cap:
                 stats["stop"] = "token_cap"
@@ -576,8 +578,6 @@ def main():
             if killed:
                 stats["stop"] = "signal"
                 control.should_training_stop = True
-            if st.global_step >= a.max_steps and not control.should_training_stop:
-                stats["stop"] = "max_steps"
             return control
 
     cfg = dict(output_dir=str(log_dir / "trainer"), per_device_train_batch_size=a.micro_batch,
@@ -623,6 +623,12 @@ def main():
         signal.signal(signal.SIGTERM, signal.SIG_DFL)
         print("SIGTERM: stopping after this step, then saving", flush=True)
     signal.signal(signal.SIGTERM, on_term)
+    if os.environ.get("KIT_DETERMINISTIC") == "1":   # train_rl.py: as repeatable as the kernels allow (the attention backward pass is not)
+        # only now, after vLLM has started: its start-up compile (torch inductor autotuning) is refused in
+        # deterministic mode; vLLM's sampling is made repeatable by VLLM_BATCH_INVARIANT instead
+        torch.use_deterministic_algorithms(True, warn_only=True)
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.deterministic = True
     try:
         trainer.train()
     finally:

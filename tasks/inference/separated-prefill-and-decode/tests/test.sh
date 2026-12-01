@@ -1,4 +1,5 @@
 #!/bin/bash
+# Grading entry point: runs the task grader, then applies the reward rule below.
 # rsi-bench reward. Runs the task's own grader (grade_task.sh, the previous test.sh, unchanged), then turns its
 # raw metric into the benchmark reward with the 90% best-trial rule: the best valid model trial in the rsi-bench
 # collection scores 1, 90% of its performance or worse scores 0, linear in between (reward_90pct.py; the best value

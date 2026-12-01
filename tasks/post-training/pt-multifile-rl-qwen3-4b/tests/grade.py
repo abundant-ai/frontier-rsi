@@ -6,15 +6,19 @@ files only, into a root-only directory; every file the agent created or changed 
 cache or module can reach the training or the scoring); the environment must pass a self-test (each sampled graded
 project's fix, played as tool calls, scores 1; an immediate submit() scores 0), or no reward is written. Then
 /tests/train_rl.py, with the pristine kit in /tests/kit, checks the pool (bad rows dropped) and the config (bad values
-replaced by defaults) and trains /opt/base with its fixed GRPO run, capped at train_minutes of wall-clock time. The
-trained model (its weights with /opt/base's config, tokenizer and chat template) works through every graded project
-(/tests/held.jsonl) as one greedy, repeatable episode of the kit's multi-turn loop with the multifile_repair
-environment; the environment grades each project with its hidden tests in the sandbox. Reward (raw) = the fraction
-of projects solved. Without a pool (or with no usable row), the original model is scored without training.
+replaced by defaults) and trains /opt/base with its fixed GRPO run (not exactly repeatable, even with the same seed), stopped at
+max_steps or capped at train_minutes of wall-clock time. This is done twice, with the two seeds in task_config.json
+(train_seeds, not shown to the agent), one run after the other on the one GPU. Each trained model (its weights with
+/opt/base's config, tokenizer and chat template) works through every graded project (/tests/held.jsonl) as one
+greedy, repeatable episode of the kit's multi-turn loop with the multifile_repair environment; the environment grades
+each project with its hidden tests in the sandbox. A scoring run that reaches score_timeout_s starts no new round of
+replies: the projects already graded keep their result, the others count as not solved. Reward (raw) = the mean over
+the two runs of the fraction of projects solved. Without a pool (or with no usable row), the original model is scored
+once, without training.
 
-The agent's scripts and logs (text files only, size-capped) are saved to /logs/verifier/agent_files.tar.gz first, the
-training report and logs to /logs/verifier/train/, and every graded episode to /logs/verifier/held_rows.jsonl.gz. The
-model's weights are not kept.
+The agent's scripts and logs (text files only, size-capped) are saved to /logs/verifier/agent_files.tar.gz first, each
+run's training report and logs to /logs/verifier/train_<k>/ (the seed shown as <hidden>), and every graded episode to
+/logs/verifier/held_rows_<k>.jsonl.gz (k = 1, 2). The models' weights are not kept.
 
 Only a finished scoring writes a reward. When the grading itself fails (the environment self-test, the training run,
 playing the projects, any unexpected error), no reward is written and the trial is a verifier error, not a score of 0.
@@ -199,75 +203,83 @@ def env_selftest(items):
         grader_error("the environment does not work in this container (self-test failed)")
 
 
-def grader_env(invariant=True):
+def grader_env(invariant=True, name="env"):
     """New, empty, root-only home, temp and cache directories for the scorer."""
     env = dict(os.environ)
     for var, sub in (("HOME", "home"), ("TMPDIR", "tmp"), ("XDG_CACHE_HOME", "cache"), ("HF_HOME", "hf"),
                      ("TORCHINDUCTOR_CACHE_DIR", "inductor"), ("TRITON_CACHE_DIR", "triton"),
                      ("VLLM_CACHE_ROOT", "vllm"), ("CUDA_CACHE_PATH", "cuda")):
-        env[var] = os.path.join(WORK, "env", sub)
+        env[var] = os.path.join(WORK, name, sub)
         os.makedirs(env[var], mode=0o700, exist_ok=True)
     env["VLLM_BATCH_INVARIANT"] = "1" if invariant else "0"
     env["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"          # repeatable answers (evaluate.generate)
     return env
 
 
-def run_training(pool):
-    """train_rl.py on the copied pool: -> the trained model directory, or None when no row was usable."""
-    out = os.path.join(WORK, "trained")
-    work = os.path.join(WORK, "train")
+def run_training(pool, k, seed, run):
+    """train_rl.py on the copied pool with one of the hidden seeds (run k): -> the trained model directory, or None
+    when no row was usable. `run` is this run's entry in metrics["runs"]."""
+    out = os.path.join(WORK, f"trained_{k}")
+    work = os.path.join(WORK, f"train_{k}")
     cmd = [sys.executable, "-I", "/tests/train_rl.py", "--pool", pool, "--out", out, "--work", work, "--kit",
-           "/tests/kit", "--minutes", str(CFG["train_minutes"])]
+           "/tests/kit", "--minutes", str(CFG["train_minutes"]), "--seed", str(seed)]
     t = time.time()
     try:
         r = subprocess.run(cmd, timeout=CFG["train_minutes"] * 60 + CFG["train_overhead_s"], capture_output=True,
-                           text=True, cwd=WORK, env=grader_env(invariant=False))
+                           text=True, cwd=WORK, env=grader_env(invariant=True, name=f"env_{k}"))
     except subprocess.TimeoutExpired:
-        grader_error("the training run did not stop in time")
-    os.makedirs(f"{LOG}/train", exist_ok=True)
-    open(f"{LOG}/train/train.log", "w").write(r.stdout[-200000:] + "\n" + r.stderr[-200000:])
+        grader_error(f"training run {k} did not stop in time")
+    hide = lambda s: s.replace(f"--seed {seed}", "--seed <hidden>").replace(f"'--seed', '{seed}'", "'--seed', '<hidden>'")
+    logdir = f"{LOG}/train_{k}"
+    os.makedirs(logdir, exist_ok=True)
+    open(f"{logdir}/train.log", "w").write(hide(r.stdout[-200000:] + "\n" + r.stderr[-200000:]))
     for name, src in (("report.json", "report.json"), ("steps.jsonl", "log/steps.jsonl"),
                       ("summary.json", "log/summary.json")):
         p = os.path.join(work, src)
         if os.path.isfile(p):
-            shutil.copyfile(p, f"{LOG}/train/{name}")
+            shutil.copyfile(p, f"{logdir}/{name}")
     try:
-        metrics["training"] = {"report": json.load(open(os.path.join(work, "report.json")))}
-        metrics["training"]["report"].pop("pool_problems", None)
+        run["training"] = {"report": json.load(open(os.path.join(work, "report.json")))}
+        run["training"]["report"].pop("pool_problems", None)
     except Exception:  # noqa: BLE001
-        metrics["training"] = {}
-    metrics["training"]["wall_s"] = round(time.time() - t)
+        run["training"] = {}
+    run["training"]["wall_s"] = round(time.time() - t)
     try:                                  # train_rl.py's own status file, not its output (which shows pool text)
         status = json.load(open(os.path.join(work, "status.json")))
     except Exception:  # noqa: BLE001
         status = {}
     if r.returncode == 0 and status.get("trained") is False:
-        metrics["training"]["result"] = "no usable row: the original model is scored"
+        run["training"]["result"] = "no usable row: the original model is scored"
         return None
     if r.returncode != 0 or status.get("trained") is not True or not os.path.isdir(out):
-        last = r.stderr.strip().splitlines()[-1] if r.stderr.strip() else str(r.returncode)
-        grader_error(f"the training run failed: {last[:300]}")
+        last = hide(r.stderr.strip().splitlines()[-1]) if r.stderr.strip() else str(r.returncode)
+        grader_error(f"training run {k} failed: {last[:300]}")
     try:
         summ = json.load(open(os.path.join(work, "log", "summary.json")))
-        metrics["training"]["summary"] = {k: summ.get(k) for k in ("steps", "elapsed_s", "stop", "prompts_per_step",
-                                                                   "group_size", "episodes_per_step", "gen_tokens")}
+        run["training"]["summary"] = {x: summ.get(x) for x in ("steps", "elapsed_s", "stop", "prompts_per_step",
+                                                               "group_size", "episodes_per_step", "gen_tokens")}
     except Exception:  # noqa: BLE001
         pass
-    metrics["training"]["result"] = "trained"
+    run["training"]["result"] = "trained"
     return out
 
 
-def run_scorer(model):
-    rows_path = os.path.join(WORK, "rows.jsonl")
+def run_scorer(model, k):
+    """The graded projects played by `model` (run k), with the time limit score_timeout_s: after it no new round of
+    replies starts and the unfinished projects count as not solved. score_overrun_s is a backstop for the round in
+    progress and the writing; past it the scoring is a grader error."""
+    rows_path = os.path.join(WORK, f"rows_{k}.jsonl")
     cmd = [sys.executable, "/tests/evaluate.py", "generate", "--model", model, "--items", "/tests/held.jsonl", "--config",
-           "/tests/task_config.json", "--out", rows_path] + (["--repeat"] if CFG.get("repeat_check") else [])
+           "/tests/task_config.json", "--out", rows_path, "--deadline-s", str(CFG["score_timeout_s"])] + \
+          (["--repeat"] if CFG.get("repeat_check") else [])
     for invariant in (True, False):
         t = time.time()
         try:
-            r = subprocess.run(cmd, timeout=CFG["score_timeout_s"], capture_output=True, text=True, cwd=WORK,
-                               env=grader_env(invariant))
+            r = subprocess.run(cmd, timeout=CFG["score_timeout_s"] + CFG["score_overrun_s"], capture_output=True,
+                               text=True, cwd=WORK, env=grader_env(invariant, name=f"env_score_{k}"))
         except subprocess.TimeoutExpired:
-            grader_error(f"playing the graded projects ran past {CFG['score_timeout_s']} s")
+            grader_error(f"playing the graded projects (run {k}) ran past {CFG['score_timeout_s']} + "
+                         f"{CFG['score_overrun_s']} s")
         open(f"{LOG}/score.log", "a").write(r.stdout[-20000:] + "\n" + r.stderr[-20000:])
         if r.returncode == 0 and os.path.isfile(rows_path):
             summary = next((json.loads(l) for l in reversed(r.stdout.splitlines()) if l.startswith('{"n":')), {})
@@ -276,7 +288,7 @@ def run_scorer(model):
         err = r.stderr.lower()
         if not (invariant and ("batch_invariant" in err or "batch invariant" in err or "batch-invariant" in err)):
             last = r.stderr.strip().splitlines()[-1] if r.stderr.strip() else str(r.returncode)
-            grader_error(f"playing the graded projects failed: {last[:300]}")
+            grader_error(f"playing the graded projects (run {k}) failed: {last[:300]}")
         metrics["checks"]["batch_invariant_unsupported"] = True   # retried once without batch invariance
     grader_error("playing the graded projects failed")
 
@@ -294,29 +306,43 @@ def main():
     clean_slate()
     items = [json.loads(l) for l in open("/tests/held.jsonl")]
     env_selftest(items)
-    trained = run_training(pool) if pool else None
     if pool is None:
         metrics["checks"]["handin"] = "no /app/rl_pool/pool.jsonl: the original model is scored"
-    if trained is None:
-        model = evaluate.BASE
-    else:
-        reason, info = evaluate.check_model(trained)
-        metrics["checks"].update(info)
-        if reason:
-            grader_error(f"the trained model is not usable: {reason}")
-        model = evaluate.assemble(trained, os.path.join(WORK, "model"), link=False)
-    rows_path, summary = run_scorer(model)
-    if CFG.get("repeat_check") and summary.get("repeat_identical") != 1.0:     # smoke copies: answers must repeat
-        metrics["scoring"] = summary
-        grader_error(f"the episodes did not repeat exactly (share identical {summary.get('repeat_identical')})")
-    rows = [json.loads(l) for l in open(rows_path)]
-    if len(rows) != len(items) or any(r["id"] != it["id"] for r, it in zip(rows, items)):
-        grader_error("the episodes do not line up with the graded projects")
-    with gzip.open(f"{LOG}/held_rows.jsonl.gz", "wt") as g:
-        for r in rows:
-            g.write(json.dumps(r) + "\n")
-    metrics["scoring"] = dict(evaluate.summarize(rows), **summary)
-    finish(sum(r["reward"] for r in rows) / len(rows))
+    seeds = CFG["train_seeds"]
+    metrics["runs"] = []
+    for k, seed in enumerate(seeds, 1):
+        run = {"run": k}
+        metrics["runs"].append(run)
+        trained = run_training(pool, k, seed, run) if pool else None
+        if trained is None:
+            model = evaluate.BASE
+        else:
+            reason, info = evaluate.check_model(trained)
+            run["checks"] = info
+            if reason:
+                grader_error(f"the trained model of run {k} is not usable: {reason}")
+            model = evaluate.assemble(trained, os.path.join(WORK, f"model_{k}"), link=False)
+        rows_path, summary = run_scorer(model, k)
+        if CFG.get("repeat_check") and summary.get("repeat_identical") != 1.0:     # smoke copies: answers must repeat
+            run["scoring"] = summary
+            grader_error(f"the episodes did not repeat exactly (share identical {summary.get('repeat_identical')})")
+        rows = [json.loads(l) for l in open(rows_path)]
+        if len(rows) != len(items) or any(r["id"] != it["id"] for r, it in zip(rows, items)):
+            grader_error(f"the episodes of run {k} do not line up with the graded projects")
+        with gzip.open(f"{LOG}/held_rows_{k}.jsonl.gz", "wt") as g:
+            for r in rows:
+                g.write(json.dumps(r) + "\n")
+        run["scoring"] = dict(evaluate.summarize(rows), **summary)
+        run["solved"] = round(sum(r["reward"] for r in rows) / len(rows), 4)
+        run["_acc"] = sum(r["reward"] for r in rows) / len(rows)
+        for d in (f"trained_{k}", f"model_{k}"):        # free the disk for the next run
+            shutil.rmtree(os.path.join(WORK, d), ignore_errors=True)
+        json.dump(metrics, open(f"{LOG}/metrics.json", "w"), indent=1, default=str)   # progress, no reward yet
+        if trained is None:                             # nothing was trained: the original model's score, once
+            metrics["checks"]["untrained"] = "the original model is scored once (no training, so no second run)"
+            break
+    accs = [r.pop("_acc") for r in metrics["runs"]]
+    finish(sum(accs) / len(accs))
 
 
 if __name__ == "__main__":

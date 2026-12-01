@@ -14,7 +14,9 @@ the code behind /app/score.py.
   is graded when the model calls submit() or its tool calls run out (reward 1 if every function passes its hidden
   tests); an episode that ends any other way (a reply cut off at turn_tokens, the context full) scores 0.
 - generate(): play() with vLLM, greedy and repeatable: the engine runs in this process, without prefix caching, and
-  the projects are always played in the same order, all of them in each round of replies.
+  the projects are always played in the same order, all of them in each round of replies. With a time limit
+  (--deadline-s), no new round of replies starts once it has passed: the projects already graded keep their
+  result, and the others count as not solved.
 
   python3 evaluate.py generate --model <assembled dir> --items <jsonl> --config <task_config.json> --out <rows.jsonl>
 """
@@ -185,8 +187,28 @@ def load_kit(cfg):
     return chat, envs, multiturn
 
 
-def play(llm, tok, items, cfg):
-    """Every project as one greedy episode: one row per project, in item order."""
+class _Deadline(Exception):
+    pass
+
+
+class _Timed:
+    """The engine, refusing to start a new round of replies after the deadline (time.time() seconds)."""
+
+    def __init__(self, llm, deadline):
+        self._llm, self._deadline = llm, deadline
+
+    def generate(self, *a, **kw):
+        if self._deadline is not None and time.time() > self._deadline:
+            raise _Deadline()
+        return self._llm.generate(*a, **kw)
+
+    def __getattr__(self, name):
+        return getattr(self._llm, name)
+
+
+def play(llm, tok, items, cfg, deadline=None):
+    """Every project as one greedy episode: one row per project, in item order. After the deadline (if any), the
+    projects not yet graded count as not solved."""
     chat, envs, multiturn = load_kit(cfg)
     m = envs.load("multifile_repair")
     made = []
@@ -200,11 +222,22 @@ def play(llm, tok, items, cfg):
     try:
         rows = [{"id": it["id"], "env": "multifile_repair", "difficulty": it.get("difficulty"), "params": it["params"]}
                 for it in items]
-        out = multiturn.run_episodes(llm, tok, rows, 0.0, cfg["context_tokens"])
+        try:
+            out = multiturn.run_episodes(_Timed(llm, deadline), tok, rows, 0.0, cfg["context_tokens"])
+        except _Deadline:
+            out = None
     finally:
         m.Env = orig
     if len(made) != len(items):
         raise RuntimeError("the episodes do not line up with the projects")
+    if out is None:                  # the time limit: graded projects keep their result, the others are not solved
+        return [{"id": it["id"], "difficulty": it.get("difficulty"),
+                 "reward": 1.0 if env.result is not None and env.result["passed"] else 0.0,
+                 "graded": env.result is not None, "calls": env.calls, "turns": None, "tokens": None,
+                 "functions": env.result["functions"] if env.result is not None else None,
+                 "grade_error": env.result["error"] if env.result is not None else None,
+                 "transcript": None, "stopped_at_time_limit": env.result is None}
+                for it, env in zip(items, made)]
     res = []
     for it, env, reward, turns, comp in zip(items, made, out["env_reward"], out["turns"], out["completion_ids"]):
         graded = env.result is not None
@@ -216,9 +249,10 @@ def play(llm, tok, items, cfg):
     return res
 
 
-def generate(model, items, cfg, out_path, gpu_util=0.85, repeat=False):
+def generate(model, items, cfg, out_path, gpu_util=0.85, repeat=False, deadline_s=None):
     """play() with vLLM. With repeat, every project is played a second time and the share of identical episodes is
-    returned too (it must be 1)."""
+    returned too (it must be 1). deadline_s: the time limit in seconds from the start (no new round of replies
+    starts after it; unfinished projects are not solved)."""
     os.environ.setdefault("VLLM_BATCH_INVARIANT", "1")
     # the engine in this process: every round's requests are queued before its first step, so the batches (and the
     # replies) are the same on every run
@@ -226,6 +260,7 @@ def generate(model, items, cfg, out_path, gpu_util=0.85, repeat=False):
     from transformers import AutoTokenizer
     from vllm import LLM
     t0 = time.time()
+    deadline = t0 + deadline_s if deadline_s else None
     tok = AutoTokenizer.from_pretrained(model)
     template = open(os.path.join(model, "chat_template.jinja")).read()
     if tok.chat_template != template:
@@ -238,9 +273,11 @@ def generate(model, items, cfg, out_path, gpu_util=0.85, repeat=False):
         kw["hf_overrides"] = vllm_overrides(model)
     llm = LLM(model=model, tokenizer=model, max_model_len=cfg["context_tokens"], gpu_memory_utilization=gpu_util,
               seed=0, generation_config="vllm", trust_remote_code=False, enable_prefix_caching=False, **kw)
-    rows = play(llm, tok, items, cfg)
+    rows = play(llm, tok, items, cfg, deadline)
     summary = {"n": len(rows), "gen_secs": round(time.time() - t0),
-               "batch_invariant": os.environ.get("VLLM_BATCH_INVARIANT") == "1"}
+               "batch_invariant": os.environ.get("VLLM_BATCH_INVARIANT") == "1",
+               "time_limit_s": deadline_s, "stopped_at_time_limit": sum(bool(r.get("stopped_at_time_limit"))
+                                                                        for r in rows)}
     if repeat:
         again = play(llm, tok, items, cfg)
         summary["repeat_identical"] = round(sum(a["transcript"] == b["transcript"] and a["reward"] == b["reward"]
@@ -283,11 +320,12 @@ def summarize(rows):
     by = {}
     for r in rows:
         by.setdefault(str(r["difficulty"]), []).append(r["reward"])
+    toks = [r["tokens"] for r in rows if r.get("tokens") is not None]   # None: cut at the scoring time limit
     return {"n": n, "solved": round(sum(r["reward"] for r in rows) / max(1, n), 4),
             "by_difficulty": {k: round(sum(v) / len(v), 4) for k, v in sorted(by.items())},
             "not_graded": round(sum(not r["graded"] for r in rows) / max(1, n), 4),
             "mean_calls": round(sum(r["calls"] for r in rows) / max(1, n), 2),
-            "mean_tokens": round(sum(r["tokens"] for r in rows) / max(1, n), 1)}
+            "mean_tokens": round(sum(toks) / len(toks), 1) if toks else None}
 
 
 def main():
@@ -299,9 +337,11 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--gpu-util", type=float, default=0.85)
     ap.add_argument("--repeat", action="store_true")
+    ap.add_argument("--deadline-s", type=float, default=None,
+                    help="time limit in seconds: unfinished projects then count as not solved")
     a = ap.parse_args()
     items = [json.loads(l) for l in open(a.items) if l.strip()]
-    generate(a.model, items, json.load(open(a.config)), a.out, a.gpu_util, a.repeat)
+    generate(a.model, items, json.load(open(a.config)), a.out, a.gpu_util, a.repeat, a.deadline_s)
 
 
 if __name__ == "__main__":

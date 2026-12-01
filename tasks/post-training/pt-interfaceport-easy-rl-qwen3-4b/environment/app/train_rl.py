@@ -3,7 +3,7 @@
   python3 train_rl.py --pool <dir with pool.jsonl [and config.json]> --out <model dir> [--minutes 120] [--check]
 
 1. config.json (optional, plain JSON) is read; a value outside its range is reported and the default used instead:
-     max_steps          int >= 1, or null (default): no step limit, the time cap stops training
+     max_steps          int 1 to 1000 (default 30): training stops after this many optimizer steps
      episodes_per_step  32 to 256, a multiple of 16 (default 64)
      num_generations    4, 8 or 16 (default 8): attempts per project in a step; episodes_per_step / num_generations
                         projects per step
@@ -20,18 +20,22 @@
      difficulty  optional str label (at most 40 characters) for the schedule (default "all")
    Checks: at most MAX_ROWS rows; 1 to 40 files with flat .py names, each at most 30000 characters, that the sandbox
    accepts; 1 to 60 hidden functions, each of a module in files, with 1 to 100 inputs and as many expected values;
-   max_calls 1 to 64; timeout_s 1 to 10; a change and a prompt of at most 30000 characters each; and the hidden tests
+   max_calls 1 to 64; timeout_s 1 to 10; a change and a non-empty prompt of at most 30000 characters each; and the hidden tests
    run on the files as given within the grading time limit (whether they pass does not matter). A row whose first
    message, in the base model's chat template, is longer than 8192 tokens is dropped too (grpo.py would skip it).
    The grader takes pool.jsonl and config.json of at most 4 GB each.
 3. GRPO from /opt/base with the kit's grpo.py: multi-turn episodes (rollouts/multiturn.py, the same loop as grading:
-   at most 4096 tokens per reply, 64 replies, 32768 tokens per episode), reward 1 or 0 from the environment; loss
+   at most 4096 tokens per reply, 64 replies, 32768 tokens per episode of which at most 24576 after the prompt), reward 1 or 0 from the environment; loss
    "dapo" (token-level, clip 0.2 low / 0.28 high, no KL penalty, truncated episodes masked out, no std scaling);
    LoRA rank 64 (alpha 128) on every projection, base weights in fp32, merged into the saved model. Training stops at
    max_steps or when --minutes run out (whichever comes first; a few minutes are kept to save), and the merged model
-   is saved to --out.
+   is saved to --out. --seed picks the random seed (default 0). Training is not exactly repeatable,
+   even with the same seed: the attention backward pass on the GPU is not deterministic. A run that reaches the
+   --minutes cap also stops wherever the machine's speed has got it.
 
---check only checks the config and the pool (step 1 and 2) and prints what training would use.
+--check only checks the config and the pool (step 1 and 2) and prints what training would use, and reports a
+hand-in the grader would score 0 because it is a symlink (/app/rl_pool, pool.jsonl or config.json) or not a
+regular file (hand_in_problems).
 """
 import argparse
 import json
@@ -44,7 +48,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-DEFAULTS = {"max_steps": None, "episodes_per_step": 64, "num_generations": 8, "temperature": 1.0,
+DEFAULTS = {"max_steps": 30, "episodes_per_step": 64, "num_generations": 8, "temperature": 1.0,
             "learning_rate": 2e-5, "schedule": None}
 LORA_RANK = 64
 MICRO_BATCH = 1               # episodes per forward/backward pass: two episodes near the 32768-token cap in one
@@ -52,11 +56,11 @@ MICRO_BATCH = 1               # episodes per forward/backward pass: two episodes
                               # count, so this changes the memory, not the gradient)
 MAX_COMPLETION = 24576        # the whole episode after the prompt (8192): fills the 32768-token context
 MAX_ROWS = 10000
+MAX_STEPS = 1000              # grpo.py builds its step dataset up front: a huge max_steps would run out of memory
 MAX_LABEL = 40
 MAX_PROMPT_CHARS = 30000
 MAX_PROMPT_TOKENS = 8192      # grpo.py's --max-prompt: it skips rows whose rendered first message is longer
 BASE = "/opt/base"
-NO_LIMIT_STEPS = 100000
 
 
 def kit_dir(arg):
@@ -92,7 +96,7 @@ def read_config(path):
             problems.append(f"{k}: not a setting (settings: {', '.join(DEFAULTS)}); ignored")
             continue
         ok = {
-            "max_steps": v is None or (isinstance(v, int) and not isinstance(v, bool) and v >= 1),
+            "max_steps": isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= MAX_STEPS,
             "episodes_per_step": isinstance(v, int) and not isinstance(v, bool) and 32 <= v <= 256 and v % 16 == 0,
             "num_generations": isinstance(v, int) and not isinstance(v, bool) and v in (4, 8, 16),
             "temperature": _num(v) and 0.6 <= v <= 1.2,
@@ -305,10 +309,17 @@ def main():
     ap.add_argument("--kit", default=None, help="the posttrain-kit directory (default: next to this file, or /app)")
     ap.add_argument("--work", default=None, help="where the checked pool, algo and logs go (default: <out>_work)")
     ap.add_argument("--workers", type=int, default=16, help="processes that check pool rows")
+    ap.add_argument("--seed", type=int, default=0, help="the random seed of the training run (default 0)")
     a = ap.parse_args()
     kit = kit_dir(a.kit)
     sys.path.insert(0, str(kit))
     pool_dir = Path(a.pool)
+    # the grader copies only a real directory with regular files (a symlink scores 0): say so before the hand-in
+    hand_in_problems = [f"{p}: a symlink; the grader would score this hand-in 0"
+                        for p in (pool_dir, pool_dir / "pool.jsonl", pool_dir / "config.json") if p.is_symlink()]
+    hand_in_problems += [f"{p}: not a regular file; the grader would score this hand-in 0"
+                         for p in (pool_dir / "pool.jsonl", pool_dir / "config.json")
+                         if p.exists() and not p.is_symlink() and not p.is_file()]
     t0 = time.time()
     cfg, cfg_problems = read_config(pool_dir / "config.json")
     rows, pool_problems = read_pool(pool_dir / "pool.jsonl", kit, a.workers)
@@ -319,7 +330,8 @@ def main():
         cfg_problems.append(f"episodes_per_step {cfg['episodes_per_step']} is not a multiple of num_generations "
                             f"{cfg['num_generations']}; num_generations {DEFAULTS['num_generations']} used")
         cfg["num_generations"] = DEFAULTS["num_generations"]
-    report = {"settings": cfg, "config_problems": cfg_problems, "rows_kept": len(rows),
+    report = {"settings": cfg, "config_problems": cfg_problems, "hand_in_problems": hand_in_problems,
+              "rows_kept": len(rows),
               "rows_dropped": sum(1 for p in pool_problems if p.endswith("dropped")),
               "labels": labels, "pool_problems": pool_problems, "check_seconds": round(time.time() - t0, 1)}
     print(json.dumps(report, indent=1), flush=True)
@@ -342,16 +354,21 @@ def main():
     stages = cfg["schedule"]["stages"] if cfg["schedule"] else []
     (work / "schedule.py").write_text(SCHEDULE.format(stages=stages, counts=labels))
     (work / "report.json").write_text(json.dumps(report, indent=1))
-    steps = cfg["max_steps"] or NO_LIMIT_STEPS
+    steps = cfg["max_steps"]
     cmd = [sys.executable, str(kit / "grpo.py"), "--model", "/opt/base", "--pool", str(work / "pool"), "--out", a.out,
            "--log", str(work / "log"), "--minutes", str(a.minutes), "--algo", str(work / "algo.py"),
            "--schedule", str(work / "schedule.py"), "--rollout", str(kit / "rollouts" / "multiturn.py"),
            "--lora", str(LORA_RANK), "--max-steps", str(steps), "--episodes-per-step", str(cfg["episodes_per_step"]),
-           "--micro-batch", str(MICRO_BATCH), "--seed", "0"]
+           "--micro-batch", str(MICRO_BATCH), "--seed", str(a.seed)]
     print("train:", " ".join(cmd), flush=True)
     # expandable segments: PyTorch reuses memory it reserved but no longer uses (without them, long episodes could
     # run the GPU out of memory with 8-12 GiB reserved but unused)
-    env = {**os.environ, "PYTHONPATH": str(kit), "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"}
+    # repeatability settings: deterministic PyTorch algorithms and cuBLAS workspace (grpo.py turns them on with
+    # KIT_DETERMINISTIC), FlashAttention's deterministic flag, and vLLM's batch-invariant kernels with the engine in
+    # this process. They do not make training exactly repeatable: the attention backward pass still is not.
+    env = {**os.environ, "PYTHONPATH": str(kit), "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+           "KIT_DETERMINISTIC": "1", "CUBLAS_WORKSPACE_CONFIG": ":4096:8", "FLASH_ATTENTION_DETERMINISTIC": "1",
+           "VLLM_BATCH_INVARIANT": "1", "VLLM_ENABLE_V1_MULTIPROCESSING": "0"}
     p = subprocess.Popen(cmd, env=env, cwd=str(kit))
     try:
         p.wait(timeout=a.minutes * 60 + 1200)          # grpo stops itself; this is a backstop
