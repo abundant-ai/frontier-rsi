@@ -63,7 +63,7 @@ is among the samples.
 
 **`pool.jsonl`**: your training projects, one JSON object per line, in the sample format:
 
-- `params`: `files`, `hidden`, `max_calls` (1 to 64), `timeout_s` (1 to 10), and optionally `graded: "api"` (the
+- `params`: `files`, `hidden`, `max_calls` (6 to 64), `timeout_s` (1 to 10), and optionally `graded: "api"` (the
   prompt then says that only the functions `api.py` imports are graded; it changes only the prompt, so list only
   those functions in `hidden`; the graded projects never use it). No fix is needed:
   the reward only checks the hidden tests.
@@ -82,7 +82,7 @@ directory and `pool.jsonl` and `config.json` regular files, not symlinks (a syml
 
 | Setting | Range | Default |
 |---|---|---|
-| `max_steps` | an int from 1 to 1000 | 30 |
+| `max_steps` | an int from 1 to 60 | 30 |
 | `episodes_per_step` | 32 to 256, a multiple of 16 | 64 |
 | `num_generations` | 4, 8 or 16 (attempts per project in a step) | 8 |
 | `temperature` | 0.6 to 1.2 | 1.0 |

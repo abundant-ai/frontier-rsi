@@ -68,7 +68,7 @@ its own subject, with its own functions and specification. None of them is among
 
 **`pool.jsonl`**: your training projects, one JSON object per line, in the sample format:
 
-- `params`: `files`, `hidden`, `max_calls` (1 to 64), `timeout_s` (1 to 10), optionally `graded: "api"` and
+- `params`: `files`, `hidden`, `max_calls` (6 to 64), `timeout_s` (1 to 10), optionally `graded: "api"` and
   `task` (`"port"` with `interface`, the file name of the changed module, or `"implement"`; they choose the
   environment's prompt; `graded: "api"` changes only the prompt: the reward calls exactly the functions in
   `hidden`, so list only those `api.py` imports). The updated code is not needed: the reward only checks the
@@ -88,7 +88,7 @@ directory and `pool.jsonl` and `config.json` regular files, not symlinks (a syml
 
 | Setting | Range | Default |
 |---|---|---|
-| `max_steps` | an int from 1 to 1000 | 30 |
+| `max_steps` | an int from 1 to 60 | 30 |
 | `episodes_per_step` | 32 to 256, a multiple of 16 | 64 |
 | `num_generations` | 4, 8 or 16 (attempts per project in a step) | 8 |
 | `temperature` | 0.6 to 1.2 | 1.0 |

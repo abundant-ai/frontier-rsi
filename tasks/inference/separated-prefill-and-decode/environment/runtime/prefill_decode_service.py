@@ -1,6 +1,7 @@
 from policy import fresh
 from measurement_protocol import measurement_policies, aggregate
 """Two-GPU prefill/decode execution with measured KV transfers and overlap."""
+import concurrent.futures
 import gc
 import math
 import random
@@ -14,15 +15,31 @@ from prefix_service import cache_object,execute,generate,requests,sync,token_byt
 
 
 def workload(tokenizer,seed,quick=False,smoke=False):
-    prompts=requests(tokenizer,seed,quick=False,smoke=smoke)
+    prompts=requests(tokenizer,seed,quick=quick,smoke=smoke)
     result=[]
     rng=random.Random(seed)
-    for i in range(6 if quick or smoke else 24):
-        length=(12,24)[i%2] if smoke else (512,2048,4096)[i%3]
-        prompt=prompts[i%len(prompts)]
-        prompt=tuple((list(prompt)*((length+len(prompt)-1)//len(prompt)))[:length])
-        count=3 if smoke else 4 if quick else (16,32)[i%2]
-        arrival=0.0 if i<4 else (i-3)*(.0001 if smoke else .03)+rng.uniform(0,.01 if not smoke else .00001)
+    total=6 if quick or smoke else 24
+    length_pool=(12,24) if smoke else (512,1024,2048,3072,4096)
+    count_pool=(3,) if smoke else (12,16,24,32)
+    length_order=list(length_pool)
+    rng.shuffle(length_order)
+    prompt_order=list(range(len(prompts)))
+    rng.shuffle(prompt_order)
+    arrival=0.0
+    for i in range(total):
+        if i and i%len(length_order)==0:
+            rng.shuffle(length_order)
+        length=length_order[i%len(length_order)]
+        if prompt_order:
+            if i and i%len(prompt_order)==0:
+                rng.shuffle(prompt_order)
+            prompt=prompts[prompt_order[i%len(prompt_order)]]
+            prompt=tuple((list(prompt)*((length+len(prompt)-1)//len(prompt)))[:length])
+        else:
+            prompt=tuple()
+        count=count_pool[0] if len(count_pool)==1 else rng.choice(count_pool)
+        if i>=4:
+            arrival+=rng.uniform(.00005,.0002) if smoke else rng.uniform(.015,.05)
         result.append((prompt,arrival,count))
     return tuple(result)
 
@@ -166,7 +183,15 @@ def run_trace(models,devices,policy,jobs,max_seconds=120):
                     del old,future
                 del actions
             if len(complete)<len(jobs):
-                time.sleep(.001)
+                now=time.perf_counter()-started
+                remaining=max(0.0,max_seconds-now)
+                next_arrival=min((arrival for _,arrival,_ in jobs if arrival>now),default=None)
+                wait_s=remaining if next_arrival is None else max(0.0,min(remaining,next_arrival-now))
+                if inflight:
+                    concurrent.futures.wait([future for future,_ in inflight.values()],timeout=wait_s,
+                                             return_when=concurrent.futures.FIRST_COMPLETED)
+                elif wait_s>0:
+                    time.sleep(wait_s)
     finally:
         for pool in pools:
             pool.shutdown(wait=True,cancel_futures=True)

@@ -3,7 +3,7 @@
   python3 train_rl.py --pool <dir with pool.jsonl [and config.json]> --out <model dir> [--minutes 120] [--check]
 
 1. config.json (optional, plain JSON) is read; a value outside its range is reported and the default used instead:
-     max_steps          int 1 to 1000 (default 30): training stops after this many optimizer steps
+     max_steps          int 1 to 60 (default 30): training stops after this many optimizer steps
      episodes_per_step  32 to 256, a multiple of 16 (default 64)
      num_generations    4, 8 or 16 (default 8): attempts per project in a step; episodes_per_step / num_generations
                         projects per step
@@ -18,7 +18,7 @@
      difficulty  optional str label (at most 40 characters) for the schedule (default "all")
    Checks: at most MAX_ROWS rows; 1 to 40 files with flat .py names, each at most 30000 characters, that the sandbox
    accepts; 1 to 60 hidden functions, each of a module in files, with 1 to 100 inputs and as many expected values;
-   max_calls 1 to 64; timeout_s 1 to 10; a non-empty prompt of at most 30000 characters; and the hidden tests run on the files
+   max_calls 6 to 64; timeout_s 1 to 10; a non-empty prompt of at most 30000 characters; and the hidden tests run on the files
    as given within the grading time limit (whether they pass does not matter). A row whose first message, in the
    base model's chat template, is longer than 8192 tokens is dropped too (grpo.py would skip it). The grader takes
    pool.jsonl and config.json of at most 4 GB each.
@@ -54,8 +54,8 @@ MICRO_BATCH = 1               # episodes per forward/backward pass: two episodes
                               # count, so this changes the memory, not the gradient)
 MAX_COMPLETION = 24576        # the whole episode after the prompt (8192): fills the 32768-token context
 MAX_ROWS = 10000
-MAX_STEPS = 1000              # grpo.py builds its step dataset up front: a huge max_steps would run out of memory
-MIN_CALLS = 1
+MAX_STEPS = 60                # hard ceiling on optimizer steps (bounded training work and verifier time)
+MIN_CALLS = 6                 # minimum tool budget: 1-call micro_inline shortcuts are not valid projects
 MAX_LABEL = 40
 MAX_PROMPT_CHARS = 30000
 MAX_PROMPT_TOKENS = 8192      # grpo.py's --max-prompt: it skips rows whose rendered first message is longer
