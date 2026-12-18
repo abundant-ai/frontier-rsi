@@ -30,7 +30,8 @@ OUT = Path("/logs/verifier")
 RUNS = 3
 TOTAL_LIMIT_SECONDS = 3600
 REQUEST_COUNT = 10_000
-CLEAN_ROOTS = ("/", "/tmp", "/var/tmp", "/dev/shm", "/run", "/app", "/home")
+CLEAN_ROOTS = ("/", "/tmp", "/var/tmp", "/dev/shm", "/run", "/run/lock", "/dev/mqueue", "/app", "/home")
+MQUEUE_ROOT = Path("/dev/mqueue")
 
 
 def set_agent_identity():
@@ -80,21 +81,47 @@ def read_agent_output(path, max_bytes=32_000_000):
         os.close(fd)
 
 
-def hash_agent_source(path, max_bytes=2_000_000):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    try:
-        info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != pwd.getpwnam("agent").pw_uid
-                or info.st_nlink != 1 or info.st_size > max_bytes):
-            raise ValueError("submission is not a regular agent-owned file")
-        with os.fdopen(os.dup(fd), "rb") as stream:
-            data = stream.read(max_bytes + 1)
-        if len(data) > max_bytes:
-            raise ValueError("submission exceeds the size limit")
-        return hashlib.sha256(data).hexdigest()
-    finally:
-        os.close(fd)
-
+def hash_submission_tree(root, max_files=4096, max_file_bytes=16_000_000,
+                         max_total_bytes=64_000_000):
+    """Hash every regular agent-owned file in the submission tree, including precompiled kernels."""
+    root = Path(root)
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError("submission is not a directory")
+    uid = agent_uid()
+    manifest = {}
+    total = 0
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        for name in dirnames:
+            path = Path(dirpath) / name
+            info = os.lstat(path)
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                raise ValueError(f"submission entry {path.relative_to(root)} is not a regular directory")
+        for name in filenames:
+            path = Path(dirpath) / name
+            rel = path.relative_to(root).as_posix()
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except OSError as exc:
+                raise ValueError(f"submission entry {rel} cannot be read") from exc
+            try:
+                info = os.fstat(fd)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid
+                        or info.st_nlink != 1 or info.st_size > max_file_bytes):
+                    raise ValueError(f"submission entry {rel} is not a regular agent-owned file")
+                with os.fdopen(os.dup(fd), "rb") as stream:
+                    data = stream.read(max_file_bytes + 1)
+            finally:
+                os.close(fd)
+            if len(data) > max_file_bytes:
+                raise ValueError(f"submission entry {rel} exceeds the size limit")
+            total += len(data)
+            if len(manifest) >= max_files or total > max_total_bytes:
+                raise ValueError("submission tree exceeds the size limit")
+            manifest[rel] = {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+    digest = hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return {"tree_sha256": digest, "files": manifest}
 
 
 def agent_uid():
@@ -127,13 +154,37 @@ def remove_agent_ipc():
                 subprocess.run(["ipcrm", flag, row[id_column]], capture_output=True)
 
 
+def remove_agent_mqueues():
+    """Remove every agent-owned POSIX message queue under /dev/mqueue."""
+    if not MQUEUE_ROOT.is_dir():
+        return 0
+    try:
+        uid = agent_uid()
+    except KeyError:
+        return 0
+    removed = 0
+    for dirpath, dirnames, filenames in os.walk(MQUEUE_ROOT, topdown=False, followlinks=False):
+        for name in filenames:
+            path = Path(dirpath) / name
+            try:
+                info = os.lstat(path)
+                if stat.S_ISLNK(info.st_mode) or info.st_uid != uid:
+                    continue
+                os.unlink(path)
+                removed += 1
+            except OSError:
+                continue
+    return removed
+
+
 def agent_paths(stamp=None):
     """Paths owned by the agent user; with `stamp`, only those created or changed after it (ctime cannot be set back)."""
     found = set()
     for root in CLEAN_ROOTS:
         if not os.path.isdir(root):
             continue
-        cmd = ["find", root, "-xdev", "-user", "agent"] + (["-cnewer", str(stamp)] if stamp else []) + ["-print0"]
+        options = ["-xdev"] if root == "/" else []
+        cmd = ["find", root, *options, "-user", "agent"] + (["-cnewer", str(stamp)] if stamp else []) + ["-print0"]
         result = subprocess.run(cmd, capture_output=True)
         found.update(p for p in result.stdout.decode(errors="surrogateescape").split("\0") if p)
     return found
@@ -150,6 +201,15 @@ def remove_agent_changes(stamp, before):
             continue
         is_dir = stat.S_ISDIR(info.st_mode)
         if is_dir and path in before:
+            try:
+                for attr in os.listxattr(path):
+                    if attr.startswith("user."):
+                        try:
+                            os.removexattr(path, attr)
+                        except OSError:
+                            pass
+            except OSError:
+                pass
             continue
         try:
             if is_dir:
@@ -166,11 +226,11 @@ def clear_development_files():
     """The submission must run from /app/submission alone: delete what the agent user created during development in
     its home and the shared temporary folders, and make /app/runs (development outputs, kept as artifacts)
     unreadable to the agent user."""
-    removed = 0
-    for root in ("/home/agent", "/tmp", "/var/tmp", "/dev/shm"):
+    removed = remove_agent_mqueues()
+    for root in ("/home/agent", "/tmp", "/var/tmp", "/dev/shm", "/run/lock"):
         if not os.path.isdir(root):
             continue
-        result = subprocess.run(["find", root, "-mindepth", "1", "-xdev", "-user", "agent", "-prune", "-print0"],
+        result = subprocess.run(["find", root, "-mindepth", "1", "-user", "agent", "-prune", "-print0"],
                                 capture_output=True)
         for path in (p for p in result.stdout.decode(errors="surrogateescape").split("\0") if p):
             try:
@@ -191,7 +251,8 @@ def clear_development_files():
 def reset_between_runs(stamp, before):
     stop_agent_processes()
     remove_agent_ipc()
-    return remove_agent_changes(stamp, before)
+    removed_mqueues = remove_agent_mqueues()
+    return remove_agent_changes(stamp, before) + removed_mqueues
 
 
 def host_info():
@@ -288,10 +349,14 @@ def main():
     EXPECTED.chmod(0o600)
     stop_agent_processes()
     candidate_path = Path("/app/submission/candidate.py")
+    submission_manifest = None
+    submission_error = None
     try:
-        candidate_sha256 = hash_agent_source(candidate_path)
-    except (OSError, ValueError):
+        submission_manifest = hash_submission_tree(Path("/app/submission"))
+        candidate_sha256 = submission_manifest["tree_sha256"]
+    except (OSError, ValueError) as exc:
         candidate_sha256 = None
+        submission_error = f"submission rejected: {exc}"
     host = host_info()
     development_paths_removed = clear_development_files()
     work = Path(tempfile.mkdtemp(prefix="bulk-inference-", dir="/tmp"))
@@ -306,16 +371,19 @@ def main():
         sampler.start()
         times, removed, reason, stdout_tail, stderr_tail = [], [], None, "", ""
         try:
-            for index in range(RUNS):
-                # Only the candidate's own run time counts toward the limit, not the grader's checks and cleanup.
-                elapsed, reason, stdout_tail, stderr_tail = timed_run(
-                    work, index, requests, expected, TOTAL_LIMIT_SECONDS - sum(times))
-                times.append(elapsed)
-                removed.append(reset_between_runs(stamp, before))
-                if reason:
-                    break
-            if not reason and sum(times) > TOTAL_LIMIT_SECONDS:
-                reason = f"The {RUNS} timed runs exceeded the {TOTAL_LIMIT_SECONDS}-second limit"
+            if submission_error is not None:
+                reason = submission_error
+            else:
+                for index in range(RUNS):
+                    # Only the candidate's own run time counts toward the limit, not the grader's checks and cleanup.
+                    elapsed, reason, stdout_tail, stderr_tail = timed_run(
+                        work, index, requests, expected, TOTAL_LIMIT_SECONDS - sum(times))
+                    times.append(elapsed)
+                    removed.append(reset_between_runs(stamp, before))
+                    if reason:
+                        break
+                if not reason and sum(times) > TOTAL_LIMIT_SECONDS:
+                    reason = f"The {RUNS} timed runs exceeded the {TOTAL_LIMIT_SECONDS}-second limit"
         finally:
             stop_sampling.set()
             sampler.join(timeout=6)
@@ -336,7 +404,8 @@ def main():
                    "development_paths_removed_before_grading": development_paths_removed,
                    "peak_gpu_memory_mb": max(memory_samples) if memory_samples else None,
                    "candidate_stdout_tail": stdout_tail,
-                   "candidate_sha256": candidate_sha256, "host": host,
+                   "candidate_sha256": candidate_sha256,
+                   "submission_manifest": submission_manifest, "host": host,
                    "holdout_sha256": hashlib.sha256(INPUT.read_bytes()).hexdigest(),
                    "expected_sha256": hashlib.sha256(EXPECTED.read_bytes()).hexdigest()}
         (OUT / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")

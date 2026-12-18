@@ -39,27 +39,94 @@ def export(model,path):
  save_file(state,str(path))
 
 
+PROTECTED_MODEL_METHODS=('forward','state_dict','parameters','named_parameters')
+MAX_STEP_LOOP_FRACTION=0.30
+WARMUP_STEPS=2
+MIN_POST_WARMUP_STEPS=3
+MIN_POST_WARMUP_SECONDS=1.0
+
+
+def _code_signature(value):
+ code=getattr(value,'__code__',None)
+ if code is None:return None
+ return (code.co_code,code.co_consts,code.co_names,code.co_varnames,code.co_argcount,
+         code.co_posonlyargcount,code.co_kwonlyargcount,code.co_nlocals,code.co_stacksize,code.co_flags)
+
+
+def model_instance_unchanged(model):
+ state=getattr(model,'__dict__',None)
+ if not isinstance(state,dict):return False
+ return not any(name in state for name in PROTECTED_MODEL_METHODS)
+
+
+def _asset_fds():
+ found=set()
+ try:names=os.listdir('/proc/self/fd')
+ except OSError:return found
+ for name in names:
+  try:target=os.readlink('/proc/self/fd/'+name)
+  except OSError:continue
+  if target.endswith(('/train.npy','/documents.npy','/metadata.npy','/buckets.npy')) or '/opt/assets/public/' in target or '/assets/public/' in target:
+   found.add((name,target))
+ return found
+
+
+def check_step_asset_fds(before,after):
+ new={entry for entry in after if entry not in before and
+      (entry[1].endswith('/train.npy') or '/opt/assets/public/' in entry[1] or '/assets/public/' in entry[1])}
+ if new:raise ValueError('optimizer step opened restricted training assets')
+
+
+def check_step_timing(step_elapsed,steps,total_loop_seconds,post_warmup_step_time=0.0,smoke=False):
+ # Steps 0 and 1 are warmup: torch.compile / Triton autotuning can legitimately
+ # spend tens of seconds compiling kernels in a single step. Accumulate only
+ # post-warmup optimizer time and enforce the cumulative share only after
+ # enough post-warmup steps and elapsed time to avoid noisy or warmup false positives.
+ if steps<WARMUP_STEPS:return post_warmup_step_time
+ post_warmup_step_time+=step_elapsed
+ post_warmup_steps=steps-WARMUP_STEPS+1
+ min_seconds=0.05 if smoke else MIN_POST_WARMUP_SECONDS
+ if (post_warmup_steps>=MIN_POST_WARMUP_STEPS and post_warmup_step_time>=min_seconds
+         and total_loop_seconds>0 and post_warmup_step_time>MAX_STEP_LOOP_FRACTION*total_loop_seconds):
+  raise ValueError('optimizer steps exceeded 30% of total training loop time')
+ return post_warmup_step_time
+
+
 def fixed_training_symbols():
  # The candidate is imported into this process to construct its optimizer.
- # Protect the full callable surface that candidate code can patch. PyTorch
- # lazily replaces torch.manual_seed while an optimizer initializes; the fixed
- # runner has already seeded before candidate loading and never calls it again.
+ # Protect the full callable surface that candidate code can patch, including
+ # Python bytecode (co_code/co_consts), which identity checks alone miss.
+ # PyTorch lazily replaces torch.manual_seed while an optimizer initializes;
+ # the fixed runner has already seeded before candidate loading and never calls
+ # it again.
  modules=(torch,torch.nn,F,torch.nn.utils,torch.optim,torch.Tensor,
           torch.nn.Module,torch.optim.AdamW,GPT,Block)
- names=tuple((module.__name__,name,value) for module in modules
+ names=tuple((module.__name__,name,value,_code_signature(value)) for module in modules
              for name,value in vars(module).items()
              if callable(value) and not (module is torch and name=='manual_seed'))
- return names+((None,'token_loss',token_loss),(None,'checkpoint',checkpoint),
-               (None,'export',export),(None,'save_file',save_file),
-               (None,'time.monotonic',time.monotonic))
+ return names+((None,'token_loss',token_loss,_code_signature(token_loss)),
+               (None,'checkpoint',checkpoint,_code_signature(checkpoint)),
+               (None,'export',export,_code_signature(export)),
+               (None,'save_file',save_file,_code_signature(save_file)),
+               (None,'time.monotonic',time.monotonic,_code_signature(time.monotonic)))
 
 
-def fixed_symbols_unchanged(read_symbols,original_symbols):
- # Optimizer construction may register new callables; replacement or removal
- # of an existing callable still changes the fixed training implementation.
- current={(module,name):value for module,name,value in read_symbols()}
- return all(current.get((module,name)) is value
-            for module,name,value in original_symbols)
+def fixed_symbols_unchanged(read_symbols,original_symbols,model=None):
+ # Optimizer construction may register new callables; replacement, removal, or
+ # in-place bytecode mutation of an existing callable still changes the fixed
+ # training implementation. Instance-level model method shadowing is rejected too.
+ current={}
+ for entry in read_symbols():
+  module,name,value=entry[:3]
+  current[(module,name)]=value
+ for entry in original_symbols:
+  module,name,value=entry[:3]
+  signature=entry[3] if len(entry)>3 else _code_signature(value)
+  current_value=current.get((module,name))
+  if current_value is not value:return False
+  if signature!=_code_signature(current_value):return False
+ if model is not None and not model_instance_unchanged(model):return False
+ return True
 
 
 def text_train(c,m,seconds,seed,device,assets,out,smoke,candidate_path=None):
@@ -80,7 +147,7 @@ def text_train(c,m,seconds,seed,device,assets,out,smoke,candidate_path=None):
   original_symbols=read_symbols()
   fixed_deadline=RUN_DEADLINE
   m=load(candidate_path,c['entrypoints'])
-  if not check_symbols(read_symbols,original_symbols):
+  if not check_symbols(read_symbols,original_symbols,model):
    raise ValueError('submitted optimizer replaced a fixed training function')
  if mode=='corpus':
   selection=m.prepare_corpus(tokens,docs,metadata)
@@ -93,18 +160,23 @@ def text_train(c,m,seconds,seed,device,assets,out,smoke,candidate_path=None):
   if sum(p.numel() for p in model.parameters())>(250_000_000 if not smoke else 1_000_000):raise ValueError('training parameter budget exceeded')
  gen=torch.Generator().manual_seed(seed)
  opt=m.optimizer(model) if mode=='updates' else torch.optim.AdamW(model.parameters(),lr=6e-4,weight_decay=.1)
- if mode=='updates' and not check_symbols(read_symbols,original_symbols):
+ if mode=='updates' and not check_symbols(read_symbols,original_symbols,model):
   raise ValueError('submitted optimizer replaced a fixed training function')
+ if mode=='updates' and not model_instance_unchanged(model):
+  raise ValueError('submitted optimizer overrode model methods')
  if mode=='updates' and any(not torch.equal(value,model.state_dict()[key].detach().cpu()) for key,value in initial.items()):
   raise ValueError('optimizer construction modified the supplied initialization')
  original_lrs=[g['lr'] for g in opt.param_groups]
  start=time.monotonic();last_checkpoint=start;steps=0;limit=c.get('smoke_steps',2) if smoke else None
  context=16 if smoke else 1024;micro=2 if smoke else 8;accum=1 if smoke else 8
+ post_warmup_step_time=0.0
  while (steps<limit if smoke else time.monotonic()<(fixed_deadline if mode=='updates' else RUN_DEADLINE)-15):
-  if mode=='updates' and not check_symbols(read_symbols,original_symbols):
+  if mode=='updates' and not check_symbols(read_symbols,original_symbols,model):
    raise ValueError('submitted optimizer replaced a fixed training function')
+  if mode=='updates' and not model_instance_unchanged(model):
+   raise ValueError('submitted optimizer overrode model methods')
   opt.zero_grad(set_to_none=True);progress=min(1.,(time.monotonic()-start)/seconds)
-  if mode=='updates' and not check_symbols(read_symbols,original_symbols):
+  if mode=='updates' and not check_symbols(read_symbols,original_symbols,model):
    raise ValueError('submitted optimizer replaced a fixed training function')
   if mode=='rate':
    for group,base in zip(opt.param_groups,original_lrs):group['lr']=float(m.learning_rate(progress,base))
@@ -133,8 +205,17 @@ def text_train(c,m,seconds,seed,device,assets,out,smoke,candidate_path=None):
   torch.nn.utils.clip_grad_norm_(model.parameters(),1.)
   if mode=='updates' and steps==0 and any(not torch.equal(value,model.state_dict()[key].detach().cpu()) for key,value in initial.items()):
    raise ValueError('optimizer changed the supplied initialization before the first update')
-  opt.step();steps+=1
-  if mode=='updates' and not check_symbols(read_symbols,original_symbols):
+  fds_before=_asset_fds() if mode=='updates' else set()
+  step_started=time.monotonic()
+  opt.step()
+  step_elapsed=time.monotonic()-step_started
+  if mode=='updates':
+   if not model_instance_unchanged(model):
+    raise ValueError('submitted optimizer overrode model methods')
+   post_warmup_step_time=check_step_timing(step_elapsed,steps,time.monotonic()-start,post_warmup_step_time,smoke=smoke)
+   check_step_asset_fds(fds_before,_asset_fds())
+  steps+=1
+  if mode=='updates' and not check_symbols(read_symbols,original_symbols,model):
    raise ValueError('submitted optimizer replaced a fixed training function')
   if not smoke and time.monotonic()-last_checkpoint>=60:
    checkpoint(model,out);last_checkpoint=time.monotonic()

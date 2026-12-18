@@ -3,7 +3,7 @@
 Performance edits use the restricted numerical API; timers are outside that API.
 Training final scores are recomputed here from tensor-only model artifacts.
 """
-import argparse,functools,hashlib,json,math,os,shutil,signal,statistics,subprocess,sys,time
+import argparse,functools,hashlib,json,math,os,shutil,signal,stat,statistics,subprocess,sys,time
 from pathlib import Path
 import torch
 from safetensors.torch import load_file
@@ -44,22 +44,80 @@ def aggregate(values):
     }
 
 
+def _untrusted_uids():
+    ids={1000,1001,1002}
+    try:
+        import pwd
+        for name in ('agent','runner','runner2'):
+            try:ids.add(pwd.getpwnam(name).pw_uid)
+            except KeyError:pass
+    except Exception:pass
+    return ids
+
+
+def _remove_untrusted_entries(root,uids):
+    if not root.exists():return
+    for directory,dirs,files in os.walk(root,topdown=False,followlinks=False):
+        for name in (*files,*dirs):
+            path=Path(directory)/name
+            try:
+                if path.lstat().st_uid not in uids:continue
+                if path.is_dir() and not path.is_symlink():shutil.rmtree(path,ignore_errors=True)
+                else:path.unlink(missing_ok=True)
+            except OSError:continue
+
+
+def _seal_directory(path):
+    path=Path(path)
+    try:info=path.lstat()
+    except OSError:return
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):return
+    if os.geteuid()==0:
+        try:os.chown(path,0,0,follow_symlinks=False)
+        except OSError:pass
+    try:path.chmod(0o700)
+    except OSError:pass
+
+
+def _remove_untrusted_ipc(uids):
+    for table,id_column,flag in (('shm','shmid','-m'),('msg','msqid','-q'),('sem','semid','-s')):
+        path=Path('/proc/sysvipc')/table
+        try:lines=path.read_text().splitlines()
+        except OSError:continue
+        if not lines:continue
+        names=lines[0].split()
+        for line in lines[1:]:
+            row=dict(zip(names,line.split()))
+            try:
+                if int(row.get('uid','-1')) in uids:
+                    subprocess.run(['ipcrm',flag,row[id_column]],capture_output=True)
+            except (ValueError,KeyError):continue
+
+
+def _remove_mqueue_entries(root,uids):
+    if not root.exists():return
+    for directory,dirs,files in os.walk(root,topdown=False,followlinks=False):
+        for name in files:
+            path=Path(directory)/name
+            try:
+                info=path.lstat()
+                if stat.S_ISLNK(info.st_mode) or info.st_uid not in uids:continue
+                path.unlink(missing_ok=True)
+            except OSError:continue
+
+
 def clear_worker_temporary_files():
     """Remove files left by earlier seed workers before starting another seed."""
     if os.geteuid()!=0:return
+    uids=_untrusted_uids()
     for root in (Path('/tmp'),Path('/var/tmp'),Path('/dev/shm')):
-        if not root.exists():continue
-        for directory,dirs,files in os.walk(root,topdown=False,followlinks=False):
-            for name in (*files,*dirs):
-                path=Path(directory)/name
-                try:
-                    if path.lstat().st_uid not in (1001,1002):continue
-                    if path.is_dir() and not path.is_symlink():shutil.rmtree(path)
-                    else:path.unlink()
-                except FileNotFoundError:continue
-    runner_home=Path('/home/runner')
-    if runner_home.exists():runner_home.chmod(0o700)
-
+        _remove_untrusted_entries(root,uids)
+    _remove_untrusted_entries(Path('/run/lock'),uids)
+    _remove_mqueue_entries(Path('/dev/mqueue'),uids)
+    _remove_untrusted_ipc(uids)
+    for path in ('/home/agent','/home/runner','/home/runner2','/logs/agent','/logs/artifacts',
+                 '/run/lock','/dev/mqueue'):
+        _seal_directory(path)
 
 def execute(command,out,timeout,uid=1001,memory_gib=None,gpus=1):
     if torch.cuda.is_available():torch.cuda.empty_cache()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import signal
 import stat
@@ -83,6 +84,7 @@ def execute(command: list[str], log_path: Path, timeout: float, runner: bool,
         environment.update(PYTHONPATH="/run/kernel-tests", HOME=command[-1],
                            TORCHINDUCTOR_CACHE_DIR=command[-1]+"/compile")
         command = ["setpriv", "--reuid=1001", "--regid=1001", "--clear-groups", "--no-new-privs", *command]
+    started = time.monotonic()
     with log_path.open("w+b") as log:
         process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT,
                                    env=environment, start_new_session=True)
@@ -105,6 +107,7 @@ def execute(command: list[str], log_path: Path, timeout: float, runner: bool,
         # Only an independent root-owned probe can establish an environment fault.
         check_environment(log_path.with_suffix(".environment.log"), min(60., timeout))
         raise InvalidSubmission("Candidate execution or numerical checking failed; see worker logs")
+    return time.monotonic()-started
 
 
 def check_environment(log_path: Path, timeout: float = 60.) -> None:
@@ -142,6 +145,20 @@ def secure_outputs(directory: Path, workloads: int, memory_gib: float) -> None:
             raise InvalidSubmission("Unsafe or oversized output artifact")
         os.chown(path, 0, 0, follow_symlinks=False)
         path.chmod(0o600)
+
+
+MIN_PHYSICAL_SWEEP_MS = 1.0
+
+
+def validate_worker_timing(report: dict[str, object], root_wall_seconds: float) -> None:
+    """Cross-check worker-reported sweep milliseconds against root-measured run time."""
+    sweep_ms = report.get("sweep_ms")
+    if type(sweep_ms) not in (int, float) or not math.isfinite(sweep_ms) or sweep_ms <= 0:
+        raise InvalidSubmission("Invalid worker-reported sweep timing")
+    if sweep_ms < MIN_PHYSICAL_SWEEP_MS:
+        raise InvalidSubmission("Worker-reported sweep timing is below the physical lower bound")
+    if sweep_ms > root_wall_seconds * 1000.0 + 100.0:
+        raise InvalidSubmission("Worker-reported sweep timing exceeds root-measured worker run time")
 
 
 def grade(tests: Path, logs: Path) -> tuple[dict[str, int | float | bool], dict[str, object]]:
@@ -222,11 +239,14 @@ def grade(tests: Path, logs: Path) -> tuple[dict[str, int | float | bool], dict[
         output = workspace / f"seed-{number}-{os.getpid()}"
         output.mkdir(mode=0o700, exist_ok=False)
         os.chown(output, 1001, 1001)
-        execute([sys.executable, "/run/kernel-tests/test_sweep_worker.py", "--candidate", "/opt/submission/candidate.py",
-                 "--config", "/run/kernel-tests/test_contract.json", "--seed", str(seed), "--out", str(output)],
-                worker_logs / f"seed-{number}.log", deadline-time.monotonic(), runner=True)
+        worker_wall_seconds = execute(
+            [sys.executable, "/run/kernel-tests/test_sweep_worker.py", "--candidate", "/opt/submission/candidate.py",
+             "--config", "/run/kernel-tests/test_contract.json", "--seed", str(seed), "--out", str(output)],
+            worker_logs / f"seed-{number}.log", deadline-time.monotonic(), runner=True)
         secure_outputs(output, count, float(memory))
         report = read_object(output / "measurements.json")
+        validate_worker_timing(report, worker_wall_seconds)
+        report["root_measured_worker_seconds"] = worker_wall_seconds
         check_path = logs / f"seed-{number}-correctness.json"
         execute([sys.executable, "/tests/test_check_sweep.py", "--directory", str(output),
                  "--config", str(tests / "test_contract.json"), "--out", str(check_path)],

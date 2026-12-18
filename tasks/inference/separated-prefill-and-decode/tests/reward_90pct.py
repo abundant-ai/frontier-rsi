@@ -37,9 +37,20 @@ def number(x):
 
 def score(raw, best, direction):
     if direction == 'maximize':
+        if raw >= best:
+            return 1.0
+        if raw <= 0.9 * best:
+            return 0.0
         x = (raw - 0.9 * best) / (0.1 * best)
+    elif direction == 'minimize':
+        if raw <= best:
+            return 1.0
+        limit = best / 0.9
+        if raw >= limit:
+            return 0.0
+        x = (limit - raw) / (limit - best)
     else:
-        x = (best / 0.9 - raw) / (best / 0.9 - best)
+        raise ValueError(f'unknown direction: {direction}')
     return min(1.0, max(0.0, x))
 
 
@@ -47,8 +58,8 @@ def raw_metric(cfg, grader, out):
     """Raw value and validity from the grader's files; (None, reason) when there is none."""
     if not isinstance(grader, dict):
         return None, 'no reward.json from the grader'
-    if 'valid' in grader and not grader['valid']:
-        return None, 'grader marked the run invalid'
+    if 'valid' not in grader or not grader['valid']:
+        return None, 'grader did not mark the run valid'
     if cfg.get('require_passed') and grader.get('passed') is not True:
         return None, 'grader checks did not pass'
     m = cfg['metric']
@@ -61,18 +72,35 @@ def raw_metric(cfg, grader, out):
     if value is None:
         return None, f"no numeric {m['key']} in {m['file']}"
     value *= m.get('sign', 1)
-    if cfg['direction'] == 'minimize' and value <= 0:
-        return None, f'non-positive {m["key"]} for a lower-is-better metric'
+    if cfg['direction'] == 'minimize' and value < 0:
+        return None, f'negative {m["key"]} for a lower-is-better metric'
     return value, None
+
+
+def write_result(out, result, note):
+    tmp = out / 'reward.json.tmp'
+    tmp.write_text(json.dumps(result) + '\n')
+    os.replace(tmp, out / 'reward.json')
+    if (out / 'reward.txt').exists():
+        (out / 'reward.txt').write_text(f"{result['reward']}\n")
+    (out / 'reward_90pct.json').write_text(json.dumps(note, indent=1) + '\n')
 
 
 def main():
     cfg_path = Path(sys.argv[1]) if len(sys.argv) > 1 else HERE / 'reward_90pct.json'
     out = Path(sys.argv[2]) if len(sys.argv) > 2 else Path('/logs/verifier')
+    out.mkdir(parents=True, exist_ok=True)
     cfg = json.loads(cfg_path.read_text())
     reward_json = out / 'reward.json'
+    best = float(cfg['best_raw'])
+    note_base = {'rule': cfg['formula'], 'direction': cfg['direction'], 'unit': cfg.get('unit'),
+                 'metric': cfg['metric'], 'best_raw': best, 'best_source': cfg.get('best_source')}
     if not reward_json.exists() and not (out / 'reward.txt').exists():
-        print('reward_90pct: the grader wrote no reward file; nothing to do')
+        reason = 'the grader wrote no reward file'
+        result = {'reward': 0.0, 'valid': 0, 'reason': reason}
+        write_result(out, result, {**note_base, 'raw_metric': None, 'reward': 0.0,
+                                   'invalid_reason': reason})
+        print('reward_90pct:', json.dumps(result))
         return
     grader = load(reward_json)
     if grader is None and (out / 'reward.txt').exists():
@@ -82,25 +110,21 @@ def main():
             grader = None
     if reward_json.exists():
         (out / 'reward_grader.json').write_bytes(reward_json.read_bytes())
-    best = float(cfg['best_raw'])
     raw, reason = raw_metric(cfg, grader, out)
     reward = 0.0 if raw is None else score(raw, best, cfg['direction'])
     result = {'reward': reward, 'valid': 0 if raw is None else 1}
     if raw is not None:
         result['raw_metric'] = raw
+    else:
+        result['reason'] = reason
     result['best_raw'] = best
+    if isinstance(grader, dict) and 'passed' in grader:
+        result['passed'] = grader['passed']
     g = number((grader or {}).get('reward'))
     if g is not None:
         result['grader_reward'] = g
-    tmp = out / 'reward.json.tmp'
-    tmp.write_text(json.dumps(result) + '\n')
-    os.replace(tmp, reward_json)
-    if (out / 'reward.txt').exists():
-        (out / 'reward.txt').write_text(f'{reward}\n')
-    note = {'rule': cfg['formula'], 'direction': cfg['direction'], 'unit': cfg.get('unit'),
-            'metric': cfg['metric'], 'best_raw': best, 'best_source': cfg.get('best_source'),
-            'raw_metric': raw, 'reward': reward, 'invalid_reason': reason}
-    (out / 'reward_90pct.json').write_text(json.dumps(note, indent=1) + '\n')
+    note = {**note_base, 'raw_metric': raw, 'reward': reward, 'invalid_reason': reason}
+    write_result(out, result, note)
     print('reward_90pct:', json.dumps(result))
 
 

@@ -6,13 +6,47 @@ Replies: O = JSON result (null after L), E = UTF-8 error message.
 """
 import json
 import os
+import resource
+import signal
 import struct
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from policy import CandidateError, compile_local  # noqa: E402
 
 _MAX_FRAME = 1 << 20
+PER_CALL_WALL_SECONDS = 0.05
+PER_CALL_CPU_SECONDS = 0.05
+CUMULATIVE_POLICY_CPU_SECONDS = 5.0
+CUMULATIVE_CPU_RLIMIT_SECONDS = 10
+
+
+class _CallbackTimeout(BaseException):
+    pass
+
+
+def _on_callback_timeout(signum, frame):
+    raise _CallbackTimeout()
+
+
+def _invoke(function, args):
+    wall_start = time.monotonic()
+    cpu_start = time.process_time()
+    signal.setitimer(signal.ITIMER_REAL, PER_CALL_WALL_SECONDS)
+    signal.setitimer(signal.ITIMER_PROF, PER_CALL_CPU_SECONDS)
+    try:
+        result = function(*args)
+    except _CallbackTimeout as exc:
+        raise CandidateError('policy call exceeded the 50 ms wall-clock/CPU limit') from exc
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.setitimer(signal.ITIMER_PROF, 0)
+    wall = time.monotonic() - wall_start
+    cpu = time.process_time() - cpu_start
+    if wall > PER_CALL_WALL_SECONDS or cpu > PER_CALL_CPU_SECONDS:
+        raise CandidateError('policy call exceeded the 50 ms wall-clock/CPU limit')
+    return result, cpu
 
 
 def _tuples(value):
@@ -30,8 +64,16 @@ def _read_exact(stream, count):
 
 
 def main():
+    try:
+        resource.setrlimit(resource.RLIMIT_CPU, (CUMULATIVE_CPU_RLIMIT_SECONDS,
+                                               CUMULATIVE_CPU_RLIMIT_SECONDS + 1))
+    except (ValueError, OSError):
+        pass
+    signal.signal(signal.SIGALRM, _on_callback_timeout)
+    signal.signal(signal.SIGPROF, _on_callback_timeout)
     incoming, outgoing = sys.stdin.buffer, sys.stdout.buffer
     function = None
+    policy_cpu = 0.0
     while True:
         try:
             head = _read_exact(incoming, 5)
@@ -47,12 +89,19 @@ def main():
                 function = compile_local(path.decode(), entrypoint.decode(), source)
                 reply = b"O", b"null"
             elif kind == b"C" and function is not None:
+                if policy_cpu >= CUMULATIVE_POLICY_CPU_SECONDS:
+                    raise CandidateError("cumulative policy CPU budget exceeded")
                 try:
-                    result = function(*_tuples(json.loads(body)))
+                    result, used_cpu = _invoke(function, _tuples(json.loads(body)))
+                    policy_cpu += used_cpu
+                    if policy_cpu > CUMULATIVE_POLICY_CPU_SECONDS:
+                        raise CandidateError("cumulative policy CPU budget exceeded")
+                except CandidateError:
+                    raise
                 except Exception as exc:
                     raise CandidateError(f"policy raised {type(exc).__name__}: {exc}") from exc
                 try:
-                    encoded = json.dumps(result).encode()
+                    encoded = json.dumps(result, allow_nan=False).encode()
                 except (TypeError, ValueError, RecursionError) as exc:
                     raise CandidateError("policy must return plain numbers, lists and tuples") from exc
                 if len(encoded) > _MAX_FRAME:

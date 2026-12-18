@@ -68,3 +68,47 @@ for root in (Path('/tmp'),Path('/var/tmp'),Path('/dev/shm')):
                 os.chmod(path,info.st_mode & ~0o077,follow_symlinks=False)
             except FileNotFoundError:continue
 PYSEAL
+
+# Seal shared IPC/state dirs and worker homes against cross-seed leakage,
+# and remove leftover SysV IPC / POSIX message queues owned by untrusted UIDs.
+python - <<'PYSEALIPC'
+import os,shutil,stat,subprocess,pwd
+from pathlib import Path
+uids={1000,1001,1002}
+for name in ('agent','runner','runner2'):
+    try:uids.add(pwd.getpwnam(name).pw_uid)
+    except KeyError:pass
+for root in (Path('/run/lock'),Path('/dev/mqueue')):
+    if not root.exists():continue
+    for directory,dirs,files in os.walk(root,topdown=False,followlinks=False):
+        for name in (*files,*dirs):
+            path=Path(directory)/name
+            try:
+                info=path.lstat()
+                if info.st_uid not in uids:continue
+                if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+                    shutil.rmtree(path,ignore_errors=True)
+                else:
+                    path.unlink(missing_ok=True)
+            except OSError:continue
+for path in ('/logs/agent','/logs/artifacts','/run/lock','/dev/mqueue','/home/agent','/home/runner','/home/runner2'):
+    try:fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    except OSError:continue
+    try:
+        if os.geteuid()==0:
+            try:os.fchown(fd,0,0)
+            except OSError:pass
+        os.fchmod(fd,0o700)
+    finally:os.close(fd)
+for table,id_column,flag in (('shm','shmid','-m'),('msg','msqid','-q'),('sem','semid','-s')):
+    try:lines=(Path('/proc/sysvipc')/table).read_text().splitlines()
+    except OSError:continue
+    if not lines:continue
+    names=lines[0].split()
+    for line in lines[1:]:
+        row=dict(zip(names,line.split()))
+        try:
+            if int(row.get('uid','-1')) in uids:
+                subprocess.run(['ipcrm',flag,row[id_column]],capture_output=True)
+        except (ValueError,KeyError):continue
+PYSEALIPC

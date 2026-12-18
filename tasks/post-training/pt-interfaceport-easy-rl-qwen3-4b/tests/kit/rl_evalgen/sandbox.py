@@ -279,6 +279,8 @@ def same(a, b, rel_tol: float = 1e-9) -> bool:
     if isinstance(a, (int, float)) and isinstance(b, (int, float)):
         if isinstance(a, int) and isinstance(b, int):
             return a == b
+        if not (math.isfinite(a) and math.isfinite(b)):
+            return False
         return abs(a - b) <= rel_tol * max(1.0, abs(a), abs(b))
     if isinstance(a, list) and isinstance(b, list):
         return len(a) == len(b) and all(same(x, y, rel_tol) for x, y in zip(a, b))
@@ -335,15 +337,82 @@ def _stdlib(libs=()):
     """Import the allowed modules (and the job's libraries) before the lockdown (afterwards, imports are refused)."""
     import bisect, collections, copy, dataclasses, datetime, decimal, fractions, functools, heapq, itertools, operator
     import re, statistics, string, types, typing, _strptime
-    allowed = {"bisect": bisect, "collections": collections, "copy": copy, "dataclasses": dataclasses,
-               "datetime": datetime, "decimal": decimal, "fractions": fractions, "functools": functools, "heapq": heapq,
-               "itertools": itertools, "math": math, "operator": operator, "re": re, "statistics": statistics,
-               "string": string, "typing": typing}
+
+    class _Namespace:
+        """Read-only view of a module exposing only safe public attributes."""
+        __slots__ = ("_name", "_attrs")
+        def __init__(self, name, attrs):
+            object.__setattr__(self, "_name", name)
+            object.__setattr__(self, "_attrs", dict(attrs))
+        def __getattr__(self, name):
+            if name.startswith("_"):
+                raise AttributeError("API not available: " + name)
+            attrs = object.__getattribute__(self, "_attrs")
+            if name not in attrs:
+                raise AttributeError("API not available: " + name)
+            return attrs[name]
+        def __setattr__(self, name, value):
+            raise TypeError("runtime namespaces are immutable")
+        def __copy__(self):
+            return self
+        def __deepcopy__(self, memo):
+            return self
+
+    _denied_attrs = {
+        "ag_code", "ag_frame", "co_code", "cr_code", "cr_frame", "f_back", "f_builtins", "f_code", "f_globals",
+        "f_locals", "func_code", "func_globals", "gi_code", "gi_frame", "gi_yieldfrom", "tb_frame", "tb_next",
+    }
+    def _safe_attr(name):
+        if not isinstance(name, str) or name.startswith("_") or name in _denied_attrs:
+            raise ValueError("attribute not allowed: " + str(name))
+        return name
+    def _safe_attrgetter(*attrs):
+        for name in attrs:
+            _safe_attr(name)
+        inner = operator.attrgetter(*attrs)
+        return lambda obj: inner(obj)
+    def _safe_methodcaller(name, *args, **kwargs):
+        _safe_attr(name)
+        inner = operator.methodcaller(name, *args, **kwargs)
+        return lambda obj: inner(obj)
+    def _public_attrs(module, skip=()):
+        attrs = {}
+        for name in dir(module):
+            if name.startswith("_") or name in skip:
+                continue
+            try:
+                value = getattr(module, name)
+            except Exception:
+                continue
+            if isinstance(value, types.ModuleType):
+                continue
+            attrs[name] = value
+        return attrs
+    safe_collections_abc = _Namespace("collections.abc", _public_attrs(collections.abc))
+    safe_collections = _Namespace("collections", {**_public_attrs(collections, skip=("abc",)),
+                                                  "abc": safe_collections_abc})
+    safe_operator = _Namespace("operator", {**_public_attrs(operator, skip=("attrgetter", "methodcaller")),
+                                            "attrgetter": _safe_attrgetter,
+                                            "methodcaller": _safe_methodcaller})
+    safe_typing = _Namespace("typing", _public_attrs(typing))
+    allowed = {"bisect": _Namespace("bisect", _public_attrs(bisect)), "collections": safe_collections,
+               "copy": _Namespace("copy", _public_attrs(copy)),
+               "dataclasses": _Namespace("dataclasses", _public_attrs(dataclasses)),
+               "datetime": _Namespace("datetime", _public_attrs(datetime)),
+               "decimal": _Namespace("decimal", _public_attrs(decimal)),
+               "fractions": _Namespace("fractions", _public_attrs(fractions)),
+               "functools": _Namespace("functools", _public_attrs(functools)),
+               "heapq": _Namespace("heapq", _public_attrs(heapq)),
+               "itertools": _Namespace("itertools", _public_attrs(itertools)),
+               "math": _Namespace("math", _public_attrs(math)), "operator": safe_operator,
+               "re": _Namespace("re", _public_attrs(re)),
+               "statistics": _Namespace("statistics", _public_attrs(statistics)),
+               "string": _Namespace("string", _public_attrs(string)), "typing": safe_typing}
     allowed["sys"] = types.SimpleNamespace(maxsize=sys.maxsize, float_info=sys.float_info, version_info=sys.version_info,
                                            setrecursionlimit=lambda n: sys.setrecursionlimit(min(int(n), 20000)),
                                            getrecursionlimit=sys.getrecursionlimit,
                                            set_int_max_str_digits=lambda n: None)
-    submodules = {"collections.abc": collections.abc}
+    submodules = {"collections.abc": safe_collections_abc}
     import importlib
     for name in libs:
         m = importlib.import_module(name)
@@ -421,6 +490,8 @@ def _safe_builtins(importer, extra=()):
 
 _CHILD = _CODEC + "\n_WARMUP = " + repr(LIBRARY_WARMUP) + "\n" + _LOCKDOWN + r'''
 def main():
+    _encode = encode
+    _json_dumps = json.dumps
     job = json.load(sys.stdin)
     result = os.fdopen(os.dup(1), "w")           # the only way out; prints go to /dev/null
     null = os.open(os.devnull, os.O_RDWR)
@@ -453,11 +524,11 @@ def main():
         fn = env[job["func"]]
         outputs = []
         for args in inputs:
-            outputs.append(encode(fn(*args)))
+            outputs.append(_encode(fn(*args)))
         out["outputs"] = outputs
     except BaseException as e:
         out["error"] = type(e).__name__ + ": " + str(e)[:200]
-    result.write(json.dumps(out))
+    result.write(_json_dumps(out, allow_nan=False))
     result.flush()
     os._exit(0)
 
@@ -484,6 +555,8 @@ class _Capture:
         return t + (f"\n[... {self.n - self.limit} more characters not shown]" if self.n > self.limit else "")
 
 def main():
+    _encode = encode
+    _json_dumps = json.dumps
     job = json.load(sys.stdin)
     result = os.fdopen(os.dup(1), "w")           # the only way out
     null = os.open(os.devnull, os.O_RDWR)
@@ -530,9 +603,12 @@ def main():
         return m
 
     def show(e):
-        frames = [fr for fr in traceback.extract_tb(e.__traceback__) if fr.filename in files]
-        head = "Traceback (most recent call last):\n" + "".join(traceback.format_list(frames)) if frames else ""
-        return head + "".join(traceback.format_exception_only(type(e), e))
+        try:
+            frames = [fr for fr in traceback.extract_tb(e.__traceback__) if fr.filename in files]
+            head = "Traceback (most recent call last):\n" + "".join(traceback.format_list(frames)) if frames else ""
+            return head + "".join(traceback.format_exception_only(type(e), e))
+        except BaseException:
+            return type(e).__name__ + ": " + str(e)[:200]
 
     out = {}
     if job["mode"] == "run":
@@ -561,14 +637,14 @@ def main():
                 try:
                     v = fn(*args)
                     try:
-                        got.append([0, encode(v)])
+                        got.append([0, _encode(v)])
                     except BaseException:
                         got.append([1, "not plain data: " + type(v).__name__])
                 except BaseException as e:
                     got.append([1, type(e).__name__])
             results.append({"outcomes": got})
         out = {"results": results}
-    result.write(json.dumps(out))
+    result.write(_json_dumps(out, allow_nan=False))
     result.flush()
     os._exit(0)
 
@@ -633,6 +709,11 @@ def _lib_job(libs) -> dict:
     return {"libs": mods, "lib_paths": paths}
 
 
+def _reject_json_constant(name: str) -> None:
+    """Reject raw NaN/Infinity/-Infinity tokens from a child process."""
+    raise ValueError(f"invalid JSON constant: {name}")
+
+
 def _launch(child: str, job: dict, timeout_s: float, memory_mb: int) -> tuple[dict | None, str | None]:
     """Run a child program on a job: (its JSON result, None) or (None, why it failed)."""
     job = {**job, "cpu_s": max(1, math.ceil(timeout_s)), "memory_mb": memory_mb, "max_output": MAX_OUTPUT_BYTES}
@@ -660,7 +741,7 @@ def _launch(child: str, job: dict, timeout_s: float, memory_mb: int) -> tuple[di
     if len(raw) > MAX_OUTPUT_BYTES:
         return None, "too much output"
     try:
-        res = json.loads(raw)
+        res = json.loads(raw, parse_constant=_reject_json_constant)
     except ValueError:
         return None, "no result"
     return (res, None) if isinstance(res, dict) else (None, "bad result")
@@ -928,7 +1009,7 @@ def project_selftest() -> None:
     for code in ["import collections\nprint(collections._sys.modules['os'].system('true'))",
                  "import collections\nprint(collections._sys.modules['builtins'].open('/etc/hosts').read())"]:
         r = run_project({"m.py": code}, "m.py")
-        assert r.exit_code == 1 and "PermissionError" in r.traceback, (code, r)
+        assert r.exit_code == 1 and ("PermissionError" in r.traceback or "AttributeError" in r.traceback), (code, r)
     # hangs and memory hogs are stopped
     assert run_project({"m.py": "while True:\n    pass"}, "m.py", timeout_s=1.5).error == "timeout"
     r = run_project({"m.py": "a = []\nwhile True:\n    a.append([3] * 100000)"}, "m.py", timeout_s=20, memory_mb=300)

@@ -17,7 +17,7 @@ def load(path, required=('configure', 'delta'), allow_attention=False):
                  'register_hook', 'register_post_accumulate_grad_hook',
                  'parameters', 'named_parameters', 'state_dict'}
     for node in ast.walk(tree):
-        if isinstance(node,ast.keyword) and node.arg in (None,'requires_grad'):
+        if isinstance(node,ast.keyword) and node.arg in (None,'requires_grad','out'):
             raise ValueError('only the trusted runner may create trainable leaf tensors; keyword unpacking is unavailable')
         if isinstance(node,(ast.ClassDef,ast.NamedExpr,ast.Lambda)):
             raise ValueError('bounded hooks cannot retain hidden callable state')

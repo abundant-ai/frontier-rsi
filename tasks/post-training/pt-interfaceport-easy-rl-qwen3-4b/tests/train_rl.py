@@ -57,10 +57,75 @@ MICRO_BATCH = 1               # episodes per forward/backward pass: two episodes
 MAX_COMPLETION = 24576        # the whole episode after the prompt (8192): fills the 32768-token context
 MAX_ROWS = 10000
 MAX_STEPS = 1000              # grpo.py builds its step dataset up front: a huge max_steps would run out of memory
+MIN_CALLS = 1
 MAX_LABEL = 40
 MAX_PROMPT_CHARS = 30000
 MAX_PROMPT_TOKENS = 8192      # grpo.py's --max-prompt: it skips rows whose rendered first message is longer
 BASE = "/opt/base"
+
+
+def _reject_json_constant(name):
+    raise ValueError(f"invalid JSON constant: {name}")
+
+
+def _raw_contains_nonfinite(value, depth=0):
+    if depth > 200:
+        return True
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, dict):
+        if "__float__" in value:
+            try:
+                return not math.isfinite(float(value["__float__"]))
+            except (TypeError, ValueError, OverflowError):
+                return True
+        return any(_raw_contains_nonfinite(k, depth + 1) or _raw_contains_nonfinite(v, depth + 1)
+                   for k, v in value.items())
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return any(_raw_contains_nonfinite(v, depth + 1) for v in value)
+    return False
+
+
+def _contains_nonfinite(value, depth=0):
+    if depth > 200:
+        return True
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if value is None or isinstance(value, (int, str, bytes)):
+        return False
+    if isinstance(value, dict):
+        return any(_contains_nonfinite(k, depth + 1) or _contains_nonfinite(v, depth + 1)
+                   for k, v in value.items())
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return any(_contains_nonfinite(v, depth + 1) for v in value)
+    try:
+        size = getattr(value, "size", None)
+        if size is not None:
+            if int(size) == 0:
+                return False
+            tolist = getattr(value, "tolist", None)
+            if callable(tolist):
+                return _contains_nonfinite(tolist(), depth + 1)
+    except Exception:
+        return True
+    return False
+
+
+def _is_empty_expected(value):
+    if value is None:
+        return True
+    if isinstance(value, (str, bytes, list, tuple, dict, set, frozenset)):
+        return len(value) == 0
+    try:
+        if getattr(value, "size", None) == 0:
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def kit_dir(arg):
@@ -77,7 +142,19 @@ def kit_dir(arg):
 # --------------------------------------------------------------------------------------------------------------------
 
 def _num(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
+    try:
+        return math.isfinite(v)
+    except (OverflowError, ValueError):
+        return False
+
+
+def _brief_json(v):
+    try:
+        return json.dumps(v, allow_nan=False)[:200]
+    except (TypeError, ValueError, OverflowError):
+        return type(v).__name__
 
 
 def read_config(path):
@@ -86,8 +163,8 @@ def read_config(path):
     if not path.exists():
         return cfg, problems
     try:
-        raw = json.loads(path.read_text())
-    except (ValueError, UnicodeDecodeError) as e:
+        raw = json.loads(path.read_text(), parse_constant=_reject_json_constant)
+    except (ValueError, UnicodeDecodeError, OverflowError, RecursionError) as e:
         return cfg, [f"config.json is not JSON ({e}); all defaults used"]
     if not isinstance(raw, dict):
         return cfg, ["config.json is not a JSON object; all defaults used"]
@@ -107,7 +184,7 @@ def read_config(path):
             cfg[k] = v
         else:
             why = _schedule_ok(v) if k == "schedule" else "out of range"
-            problems.append(f"{k} = {json.dumps(v)[:200]}: {why}; default {json.dumps(DEFAULTS[k])} used")
+            problems.append(f"{k} = {_brief_json(v)}: {why}; default {json.dumps(DEFAULTS[k])} used")
     return cfg, problems
 
 
@@ -175,17 +252,31 @@ def check_row(r, kit):
         if not isinstance(h["inputs"], list) or not 1 <= len(h["inputs"]) <= 100 or \
                 not isinstance(h["expected"], list) or len(h["expected"]) != len(h["inputs"]):
             return "hidden: 1 to 100 inputs per function, one expected value each"
+        decoded_expected = []
         try:
             for args in h["inputs"]:
                 if not isinstance(args, list):
                     return "hidden: each input is a list of encoded arguments"
-                [decode(a) for a in args]
-            [decode(v) for v in h["expected"]]
+                for a in args:
+                    if _raw_contains_nonfinite(a):
+                        return "hidden: a non-finite input value is not allowed"
+                    decoded = decode(a)
+                    if _contains_nonfinite(decoded):
+                        return "hidden: a non-finite input value is not allowed"
+            for v in h["expected"]:
+                if _raw_contains_nonfinite(v):
+                    return "hidden: a non-finite expected value is not allowed"
+                decoded = decode(v)
+                if _contains_nonfinite(decoded):
+                    return "hidden: a non-finite expected value is not allowed"
+                decoded_expected.append(decoded)
         except Exception as e:
             return f"hidden: a value is not in sandbox.encode's format ({type(e).__name__})"
+        if all(_is_empty_expected(v) for v in decoded_expected):
+            return "hidden: expected values are empty or vacuous"
     mc, ts = p.get("max_calls"), p.get("timeout_s")
-    if not isinstance(mc, int) or isinstance(mc, bool) or not 1 <= mc <= 64:
-        return "max_calls must be an int from 1 to 64"
+    if not isinstance(mc, int) or isinstance(mc, bool) or not MIN_CALLS <= mc <= 64:
+        return f"max_calls must be an int from {MIN_CALLS} to 64"
     if not _num(ts) or not 1 <= ts <= 10:
         return "timeout_s must be a number from 1 to 10"
     if "graded" in p and p["graded"] != "api":
@@ -223,8 +314,8 @@ def read_pool(path, kit, workers):
                 problems.append(f"more than {MAX_ROWS} rows: the rest are dropped")
                 break
             try:
-                raw.append((n, json.loads(line)))
-            except ValueError:
+                raw.append((n, json.loads(line, parse_constant=_reject_json_constant)))
+            except (ValueError, OverflowError, RecursionError):
                 problems.append(f"line {n}: not JSON; dropped")
     with ThreadPoolExecutor(workers) as ex:
         verdicts = list(ex.map(lambda nr: check_row(nr[1], kit), raw))

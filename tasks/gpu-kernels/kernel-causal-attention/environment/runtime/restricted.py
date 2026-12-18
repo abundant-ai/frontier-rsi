@@ -50,6 +50,7 @@ def validate(source,required):
         if isinstance(n,ast.Attribute) and n.attr not in ATTRIBUTES:raise ValueError('attribute outside numerical API: '+n.attr)
         if isinstance(n,ast.FunctionDef) and n.name.startswith('__'):raise ValueError('special methods are unavailable')
         if isinstance(n,ast.ClassDef):
+            if n.keywords:raise ValueError('class keywords are unavailable')
             if len(n.bases)!=1 or ast.unparse(n.bases[0])!='torch.autograd.Function':raise ValueError('only autograd.Function classes are supported')
         if isinstance(n,(ast.Assign,ast.AnnAssign,ast.AugAssign,ast.For,ast.AsyncFor,ast.comprehension,ast.NamedExpr)):
             targets=n.targets if isinstance(n,ast.Assign) else [n.target]
@@ -57,7 +58,7 @@ def validate(source,required):
         if isinstance(n,ast.Import):
             if any(x.name not in ('torch','math','triton','triton.language') for x in n.names):raise ValueError('import outside numerical API')
         if isinstance(n,ast.ImportFrom):
-            allowed={'torch.nn':{'functional'},'kernel_ops':{'reference','attention'},'basic_gemm':{'matmul'},'packing':{'padded'},'torch.utils.checkpoint':{'checkpoint'}}
+            allowed={'torch.nn':{'functional'},'basic_gemm':{'matmul'},'packing':{'padded'},'torch.utils.checkpoint':{'checkpoint'}}
             if n.level or n.module not in allowed or any(x.name not in allowed[n.module] for x in n.names):raise ValueError('import outside numerical API')
     names={n.name for n in tree.body if isinstance(n,ast.FunctionDef)}
     if not set(required)<=names:raise ValueError('missing required entrypoint')
@@ -66,7 +67,6 @@ def validate(source,required):
 
 def load(path,required):
     path=Path(path);source=path.read_text();tree=validate(source,required)
-    from kernel_ops import reference,attention
     from packing import padded
     from basic_gemm import matmul
     from torch.utils.checkpoint import checkpoint
@@ -77,12 +77,12 @@ def load(path,required):
     torch_api.update(distributed=distributed,nn=Facade({'functional':functional}),autograd=Facade({'Function':torch.autograd.Function}),utils=Facade({'checkpoint':Facade({'checkpoint':checkpoint})}))
     modules={'torch':Facade(torch_api),'torch.nn':Facade({'functional':functional}),
       'math':Facade({n:getattr(math,n) for n in ['sqrt','exp','log','log2','cos','sin','pi','ceil','floor']}),
-      'kernel_ops':Facade({'reference':reference,'attention':attention}),'packing':Facade({'padded':padded}),
+      'packing':Facade({'padded':padded}),
       'basic_gemm':Facade({'matmul':matmul}),'torch.utils.checkpoint':Facade({'checkpoint':checkpoint})}
     def importer(name,globals=None,locals=None,fromlist=(),level=0):
         if name in ('triton','triton.language'):
             import triton,triton.language as tl
-            language=tl
+            language=Facade({n:getattr(tl,n) for n in TL_NAMES})
             triton_api=Facade({**{n:getattr(triton,n) for n in TRITON_NAMES},'language':language})
             return language if name=='triton.language' and fromlist else triton_api
         if name not in modules:raise ImportError('module unavailable: '+name)

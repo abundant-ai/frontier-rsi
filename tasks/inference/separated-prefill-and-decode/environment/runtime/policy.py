@@ -196,9 +196,12 @@ def fresh(function):
     return function.reset()
 
 
+MAX_POLICY_CALL_SECONDS = 0.05
+
+
 def call(function, *args):
     from execution_guard import deadline
-    with deadline(.1):
+    with deadline(MAX_POLICY_CALL_SECONDS):
         try:
             return function(*args)
         except CandidateError:

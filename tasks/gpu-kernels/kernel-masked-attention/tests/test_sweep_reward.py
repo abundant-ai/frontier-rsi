@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import math
 from statistics import median
 
 from test_sweep_protocol import PROTOCOL, SEED_COUNT, positive, variation
 
 PARTIAL_CREDIT_BAND = 0.10
+MIN_PHYSICAL_SWEEP_MS = 1.0
 
 
 class MeasurementError(ValueError):
@@ -108,6 +110,13 @@ def decide(records: Sequence[Mapping[str, object]], target: Mapping[str, object]
         elapsed, peak = record.get("sweep_ms"), record.get("peak_allocated_bytes")
         if not positive(elapsed) or not positive(peak) or peak > memory_gib * 1024**3:
             raise MeasurementError("Invalid duration or GPU memory evidence")
+        if elapsed < MIN_PHYSICAL_SWEEP_MS:
+            raise MeasurementError("Sweep duration is below the physical lower bound")
+        root_wall = record.get("root_measured_worker_seconds")
+        if root_wall is not None:
+            if (type(root_wall) not in (int, float) or not math.isfinite(root_wall)
+                    or root_wall <= 0 or elapsed > root_wall * 1000.0 + 100.0):
+                raise MeasurementError("Worker-reported timing exceeds root-measured worker run time")
         if validate_hardware(record.get("hardware_before")) != validate_hardware(record.get("hardware_after")):
             raise MeasurementError("GPU identity changed during the sweep")
         by_seed[seed] = float(elapsed)

@@ -45,7 +45,7 @@ def finish(acc=None, reason=""):
     if acc is not None:
         metrics["solved"] = round(acc, 4)
     metrics.update({"reward": round(reward, 4), "reason": reason})
-    json.dump({"reward": metrics["reward"]}, open(f"{LOG}/reward.json", "w"))
+    json.dump({"reward": metrics["reward"], "valid": 1}, open(f"{LOG}/reward.json", "w"))
     open(f"{LOG}/reward.txt", "w").write(f"{metrics['reward']}\n")
     json.dump(metrics, open(f"{LOG}/metrics.json", "w"), indent=1)
     print(json.dumps(metrics, indent=1))

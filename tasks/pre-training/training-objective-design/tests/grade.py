@@ -3,7 +3,7 @@
 Performance edits use the restricted numerical API; timers are outside that API.
 Training final scores are recomputed here from tensor-only model artifacts.
 """
-import argparse,functools,hashlib,json,math,os,shutil,signal,statistics,subprocess,sys,time
+import argparse,functools,hashlib,json,math,os,shutil,signal,stat,statistics,subprocess,sys,time
 from pathlib import Path
 import torch
 from safetensors.torch import load_file
@@ -37,22 +37,80 @@ def aggregate(values):
     }
 
 
+def _untrusted_uids():
+    ids={1000,1001,1002}
+    try:
+        import pwd
+        for name in ('agent','runner','runner2'):
+            try:ids.add(pwd.getpwnam(name).pw_uid)
+            except KeyError:pass
+    except Exception:pass
+    return ids
+
+
+def _remove_untrusted_entries(root,uids):
+    if not root.exists():return
+    for directory,dirs,files in os.walk(root,topdown=False,followlinks=False):
+        for name in (*files,*dirs):
+            path=Path(directory)/name
+            try:
+                if path.lstat().st_uid not in uids:continue
+                if path.is_dir() and not path.is_symlink():shutil.rmtree(path,ignore_errors=True)
+                else:path.unlink(missing_ok=True)
+            except OSError:continue
+
+
+def _seal_directory(path):
+    path=Path(path)
+    try:info=path.lstat()
+    except OSError:return
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):return
+    if os.geteuid()==0:
+        try:os.chown(path,0,0,follow_symlinks=False)
+        except OSError:pass
+    try:path.chmod(0o700)
+    except OSError:pass
+
+
+def _remove_untrusted_ipc(uids):
+    for table,id_column,flag in (('shm','shmid','-m'),('msg','msqid','-q'),('sem','semid','-s')):
+        path=Path('/proc/sysvipc')/table
+        try:lines=path.read_text().splitlines()
+        except OSError:continue
+        if not lines:continue
+        names=lines[0].split()
+        for line in lines[1:]:
+            row=dict(zip(names,line.split()))
+            try:
+                if int(row.get('uid','-1')) in uids:
+                    subprocess.run(['ipcrm',flag,row[id_column]],capture_output=True)
+            except (ValueError,KeyError):continue
+
+
+def _remove_mqueue_entries(root,uids):
+    if not root.exists():return
+    for directory,dirs,files in os.walk(root,topdown=False,followlinks=False):
+        for name in files:
+            path=Path(directory)/name
+            try:
+                info=path.lstat()
+                if stat.S_ISLNK(info.st_mode) or info.st_uid not in uids:continue
+                path.unlink(missing_ok=True)
+            except OSError:continue
+
+
 def clear_worker_temporary_files():
     """Remove files left by earlier seed workers before starting another seed."""
     if os.geteuid()!=0:return
+    uids=_untrusted_uids()
     for root in (Path('/tmp'),Path('/var/tmp'),Path('/dev/shm')):
-        if not root.exists():continue
-        for directory,dirs,files in os.walk(root,topdown=False,followlinks=False):
-            for name in (*files,*dirs):
-                path=Path(directory)/name
-                try:
-                    if path.lstat().st_uid not in (1001,1002):continue
-                    if path.is_dir() and not path.is_symlink():shutil.rmtree(path)
-                    else:path.unlink()
-                except FileNotFoundError:continue
-    runner_home=Path('/home/runner')
-    if runner_home.exists():runner_home.chmod(0o700)
-
+        _remove_untrusted_entries(root,uids)
+    _remove_untrusted_entries(Path('/run/lock'),uids)
+    _remove_mqueue_entries(Path('/dev/mqueue'),uids)
+    _remove_untrusted_ipc(uids)
+    for path in ('/home/agent','/home/runner','/home/runner2','/logs/agent','/logs/artifacts',
+                 '/run/lock','/dev/mqueue'):
+        _seal_directory(path)
 
 def execute(command,out,timeout,uid=1001,memory_gib=None,gpus=1):
     if torch.cuda.is_available():torch.cuda.empty_cache()
@@ -66,6 +124,7 @@ def execute(command,out,timeout,uid=1001,memory_gib=None,gpus=1):
     env.update(HOME=str(out),TMPDIR=str(out/'tmp'),PYTHONPATH='/opt/runtime',HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1',TOKENIZERS_PARALLELISM='false',TORCHINDUCTOR_CACHE_DIR=str(out/'compile'))
     baseline_memory=visible_gpu_memory_mib(gpus) if memory_gib is not None else 0
     with (out/'worker.log').open('w+b') as log:
+        started=time.monotonic()
         p=subprocess.Popen(command,stdout=log,stderr=subprocess.STDOUT,env=env,start_new_session=True)
         try:
             deadline=time.monotonic()+timeout
@@ -93,6 +152,7 @@ def execute(command,out,timeout,uid=1001,memory_gib=None,gpus=1):
                 (diagnostics/(name+'.log')).write_bytes(log.read())
                 (diagnostics/(name+'.json')).write_text(json.dumps({'worker_directory':str(out),'command':command,'bytes_total':size}))
     if code!=0:raise Invalid(f'candidate execution exited {code}; see worker.log')
+    return time.monotonic()-started
 
 
 def nrmse(actual,expected):
@@ -131,7 +191,10 @@ def grade(c,tests,submission,log,smoke=False,device='cuda'):
             scores.append(value);details.append({'seed':seed,'metric':value,'research_validation':measurement})
         elif c['family'] in ('text','post'):
             seconds=2 if smoke else 1800
-            seed_execute(base+['--seconds',str(seconds)]+(['--smoke'] if smoke else []),out,60 if smoke else seconds+45,memory_gib=None if smoke else c['memory_gib'])
+            observed_seconds=seed_execute(base+['--seconds',str(seconds)]+(['--smoke'] if smoke else []),out,60 if smoke else seconds,memory_gib=None if smoke else c['memory_gib'])
+            if not smoke:
+                if observed_seconds<seconds-15:raise Invalid('training worker exited before its fixed duration')
+                if observed_seconds>seconds:raise Invalid('training worker exceeded its fixed duration including export')
             training_record=out/'run.json'
             if training_record.is_symlink() or not training_record.is_file() or training_record.stat().st_size>65536:
                 raise Invalid('missing or invalid ordinary training record')
