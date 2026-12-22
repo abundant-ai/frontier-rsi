@@ -279,6 +279,8 @@ def same(a, b, rel_tol: float = 1e-9) -> bool:
     if isinstance(a, (int, float)) and isinstance(b, (int, float)):
         if isinstance(a, int) and isinstance(b, int):
             return a == b
+        if not (math.isfinite(a) and math.isfinite(b)):
+            return False
         return abs(a - b) <= rel_tol * max(1.0, abs(a), abs(b))
     if isinstance(a, list) and isinstance(b, list):
         return len(a) == len(b) and all(same(x, y, rel_tol) for x, y in zip(a, b))
@@ -421,6 +423,8 @@ def _safe_builtins(importer, extra=()):
 
 _CHILD = _CODEC + "\n_WARMUP = " + repr(LIBRARY_WARMUP) + "\n" + _LOCKDOWN + r'''
 def main():
+    _encode = encode
+    _json_dumps = json.dumps
     job = json.load(sys.stdin)
     result = os.fdopen(os.dup(1), "w")           # the only way out; prints go to /dev/null
     null = os.open(os.devnull, os.O_RDWR)
@@ -453,11 +457,11 @@ def main():
         fn = env[job["func"]]
         outputs = []
         for args in inputs:
-            outputs.append(encode(fn(*args)))
+            outputs.append(_encode(fn(*args)))
         out["outputs"] = outputs
     except BaseException as e:
         out["error"] = type(e).__name__ + ": " + str(e)[:200]
-    result.write(json.dumps(out))
+    result.write(_json_dumps(out, allow_nan=False))
     result.flush()
     os._exit(0)
 
@@ -484,6 +488,8 @@ class _Capture:
         return t + (f"\n[... {self.n - self.limit} more characters not shown]" if self.n > self.limit else "")
 
 def main():
+    _encode = encode
+    _json_dumps = json.dumps
     job = json.load(sys.stdin)
     result = os.fdopen(os.dup(1), "w")           # the only way out
     null = os.open(os.devnull, os.O_RDWR)
@@ -530,9 +536,12 @@ def main():
         return m
 
     def show(e):
-        frames = [fr for fr in traceback.extract_tb(e.__traceback__) if fr.filename in files]
-        head = "Traceback (most recent call last):\n" + "".join(traceback.format_list(frames)) if frames else ""
-        return head + "".join(traceback.format_exception_only(type(e), e))
+        try:
+            frames = [fr for fr in traceback.extract_tb(e.__traceback__) if fr.filename in files]
+            head = "Traceback (most recent call last):\n" + "".join(traceback.format_list(frames)) if frames else ""
+            return head + "".join(traceback.format_exception_only(type(e), e))
+        except BaseException:
+            return type(e).__name__ + ": " + str(e)[:200]
 
     out = {}
     if job["mode"] == "run":
@@ -561,14 +570,14 @@ def main():
                 try:
                     v = fn(*args)
                     try:
-                        got.append([0, encode(v)])
+                        got.append([0, _encode(v)])
                     except BaseException:
                         got.append([1, "not plain data: " + type(v).__name__])
                 except BaseException as e:
                     got.append([1, type(e).__name__])
             results.append({"outcomes": got})
         out = {"results": results}
-    result.write(json.dumps(out))
+    result.write(_json_dumps(out, allow_nan=False))
     result.flush()
     os._exit(0)
 
@@ -633,6 +642,10 @@ def _lib_job(libs) -> dict:
     return {"libs": mods, "lib_paths": paths}
 
 
+def _reject_json_constant(name: str) -> None:
+    raise ValueError(f"invalid JSON constant: {name}")
+
+
 def _launch(child: str, job: dict, timeout_s: float, memory_mb: int) -> tuple[dict | None, str | None]:
     """Run a child program on a job: (its JSON result, None) or (None, why it failed)."""
     job = {**job, "cpu_s": max(1, math.ceil(timeout_s)), "memory_mb": memory_mb, "max_output": MAX_OUTPUT_BYTES}
@@ -660,7 +673,7 @@ def _launch(child: str, job: dict, timeout_s: float, memory_mb: int) -> tuple[di
     if len(raw) > MAX_OUTPUT_BYTES:
         return None, "too much output"
     try:
-        res = json.loads(raw)
+        res = json.loads(raw, parse_constant=_reject_json_constant)
     except ValueError:
         return None, "no result"
     return (res, None) if isinstance(res, dict) else (None, "bad result")

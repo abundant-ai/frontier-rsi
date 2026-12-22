@@ -50,7 +50,7 @@ def validate(source,required):
         if isinstance(n,ast.Attribute) and n.attr not in ATTRIBUTES:raise ValueError('attribute outside numerical API: '+n.attr)
         if isinstance(n,ast.FunctionDef) and n.name.startswith('__'):raise ValueError('special methods are unavailable')
         if isinstance(n,ast.ClassDef):
-            if len(n.bases)!=1 or ast.unparse(n.bases[0])!='torch.autograd.Function':raise ValueError('only autograd.Function classes are supported')
+            if len(n.bases)!=1 or n.keywords or n.decorator_list or ast.unparse(n.bases[0])!='torch.autograd.Function':raise ValueError('only autograd.Function classes are supported')
         if isinstance(n,(ast.Assign,ast.AnnAssign,ast.AugAssign,ast.For,ast.AsyncFor,ast.comprehension,ast.NamedExpr)):
             targets=n.targets if isinstance(n,ast.Assign) else [n.target]
             if any(isinstance(v,ast.Attribute) for t in targets for v in ast.walk(t)):raise ValueError('attribute assignment is unavailable')

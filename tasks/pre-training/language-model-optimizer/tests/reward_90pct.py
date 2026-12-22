@@ -37,8 +37,12 @@ def number(x):
 
 def score(raw, best, direction):
     if direction == 'maximize':
+        if raw >= best:
+            return 1.0
         x = (raw - 0.9 * best) / (0.1 * best)
     else:
+        if raw <= best:
+            return 1.0
         x = (best / 0.9 - raw) / (best / 0.9 - best)
     return min(1.0, max(0.0, x))
 
