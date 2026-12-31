@@ -61,7 +61,9 @@ def main():
             digest = hashlib.sha256(repr(jobs).encode()).hexdigest()
             result = evaluate_pipeline((first, second), devices, policy, jobs, quick=args.smoke,
                                        repetitions=repetitions)
-            return {'workload_sha256': digest, **result}
+            return {'workload_sha256': digest,
+                    'request_shapes': [[len(prompt), count] for prompt, _, count in jobs],
+                    **result}
         before = environment_metadata()
         (out / 'environment-before.json').write_text(json.dumps(before, indent=2) + '\n')
         # Warm up on separate inputs before recording either seed.
@@ -91,7 +93,7 @@ def main():
             raise RuntimeError('missing or invalid candidate timings')
         mean_seconds = statistics.mean(all_timings)
         raw_score = -mean_seconds
-        record = {'schema_version': 1, 'protocol': PROTOCOL, 'valid': True,
+        record = {'schema_version': 1, 'protocol': PROTOCOL, 'layout': 'balanced-shuffle-v1', 'valid': True,
                   'calibration_status': 'uncalibrated',
                   'candidate_sha256': policy.source_sha256,
                   'config_sha256': hashlib.sha256(Path(args.config).read_bytes()).hexdigest(),

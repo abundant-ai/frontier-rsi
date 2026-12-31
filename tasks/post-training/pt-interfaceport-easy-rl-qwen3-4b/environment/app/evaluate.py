@@ -206,6 +206,14 @@ class _Timed:
         return getattr(self._llm, name)
 
 
+def interface_intact(params, files):
+    # Compare final contents so restoring the supplied module is permitted.
+    if params.get("task") != "port":
+        return True
+    name = params["interface"]
+    return name in files and files[name] == params["files"][name]
+
+
 def play(llm, tok, items, cfg, deadline=None):
     """Every project as one greedy episode: one row per project, in item order. After the deadline (if any), the
     projects not yet graded count as not solved."""
@@ -217,6 +225,13 @@ def play(llm, tok, items, cfg, deadline=None):
         def __init__(self, params):
             super().__init__(params)
             made.append(self)
+
+        def _finish(self, note):
+            if not interface_intact(self.p, self.files):
+                self.result = {"passed": False, "functions": {h["func"]: False for h in self.p["hidden"]},
+                               "error": "the supplied interface module was changed"}
+                return note, 0.0, True
+            return super()._finish(note)
 
     m.Env, orig = Recorded, m.Env
     try:

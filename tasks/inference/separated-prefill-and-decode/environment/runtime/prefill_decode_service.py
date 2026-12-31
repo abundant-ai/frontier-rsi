@@ -6,7 +6,7 @@ import math
 import random
 import statistics
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 import torch
 from policy import CandidateError,call
@@ -15,13 +15,20 @@ from prefix_service import cache_object,execute,generate,requests,sync,token_byt
 
 def workload(tokenizer,seed,quick=False,smoke=False):
     prompts=requests(tokenizer,seed,quick=False,smoke=smoke)
-    result=[]
+    # Keep exactly four copies of each of the six (input, output)
+    # combinations per full stream. Request ID denotes arrival order only.
+    size=6 if quick or smoke else 24
+    lengths=(12,24) if smoke else (512,2048,4096)
+    pairs=[(lengths[i%len(lengths)],3 if smoke else 4 if quick else (16,32)[i%2])
+           for i in range(size)]
     rng=random.Random(seed)
-    for i in range(6 if quick or smoke else 24):
-        length=(12,24)[i%2] if smoke else (512,2048,4096)[i%3]
-        prompt=prompts[i%len(prompts)]
+    rng.shuffle(pairs)
+    indices=list(range(len(prompts)))
+    rng.shuffle(indices)
+    result=[]
+    for i,(length,count) in enumerate(pairs):
+        prompt=prompts[indices[i]]
         prompt=tuple((list(prompt)*((length+len(prompt)-1)//len(prompt)))[:length])
-        count=3 if smoke else 4 if quick else (16,32)[i%2]
         arrival=0.0 if i<4 else (i-3)*(.0001 if smoke else .03)+rng.uniform(0,.01 if not smoke else .00001)
         result.append((prompt,arrival,count))
     return tuple(result)
@@ -113,6 +120,12 @@ def execute_batch(model,device,gpu,ids,quantum,jobs,old_states,outputs,started):
     return generated,times,[None if state is None else {'gpu':gpu,'cache':state} for state in states],transferred
 
 
+def timed_actions(*args):
+    started=time.perf_counter()
+    actions=checked_actions(*args)
+    return actions,time.perf_counter()-started
+
+
 def run_trace(models,devices,policy,jobs,max_seconds=120):
     for device in devices:
         sync(device)
@@ -127,6 +140,12 @@ def run_trace(models,devices,policy,jobs,max_seconds=120):
         if str(device).startswith('cuda'):
             torch.cuda.reset_peak_memory_stats(device)
     pools=[ThreadPoolExecutor(max_workers=1) for _ in devices]
+    planner=ThreadPoolExecutor(max_workers=1)
+    pending=None
+    last_decision=None
+    decisions=0
+    policy_seconds=0.0
+    dispatch_trace=[]
     try:
         while len(complete)<len(jobs):
             now=time.perf_counter()-started
@@ -151,8 +170,19 @@ def run_trace(models,devices,policy,jobs,max_seconds=120):
             used=sum(state_bytes(state) for state in states)+sum(reserved.values())
             peak_reserved=max(peak_reserved,used)
             busy=tuple(gpu in inflight for gpu in range(2))
-            if ready and not all(busy):
-                actions=checked_actions(policy,now,ready,busy,budget-used,bpt)
+            # Outstanding decisions are over an immutable snapshot. Completions
+            # can release reservations but cannot invalidate a ready request.
+            signature=(ready,busy,budget-used)
+            if pending is None and ready and not all(busy) and signature != last_decision:
+                last_decision=signature
+                decisions+=1
+                pending=planner.submit(timed_actions,policy,now,ready,busy,budget-used,bpt)
+            if pending is not None and pending.done():
+                actions,seconds=pending.result()
+                policy_seconds+=seconds
+                if actions:
+                    dispatch_trace.append(actions)
+                pending=None
                 rows={row[0]:row for row in ready}
                 for gpu,ids,quantum in actions:
                     old=[states[i] for i in ids]
@@ -164,10 +194,24 @@ def run_trace(models,devices,policy,jobs,max_seconds=120):
                                              [tuple(outputs[i]) for i in ids],started)
                     inflight[gpu]=(future,ids);dispatches+=1
                     del old,future
-                del actions
+                if actions or signature != last_decision:
+                    continue
             if len(complete)<len(jobs):
-                time.sleep(.001)
+                # Wake once per arrival, completion or policy reply, never for
+                # repeated empty actions against the same scheduling state.
+                events=[future for future,_ in inflight.values()]
+                if pending is not None:
+                    events.append(pending)
+                wake=min((arrival for _,arrival,_ in jobs if arrival>now),default=max_seconds)
+                delay=max(0.,min(max_seconds,wake)-(time.perf_counter()-started))
+                if events:
+                    wait(events,timeout=delay,return_when=FIRST_COMPLETED)
+                elif ready:
+                    raise CandidateError('scheduler made no progress')
+                else:
+                    time.sleep(delay)
     finally:
+        planner.shutdown(wait=True,cancel_futures=True)
         for pool in pools:
             pool.shutdown(wait=True,cancel_futures=True)
     elapsed=time.perf_counter()-started
@@ -179,7 +223,8 @@ def run_trace(models,devices,policy,jobs,max_seconds=120):
     gc.collect()
     return {'outputs':outputs,'elapsed_seconds':elapsed,'p95_first_token_seconds':p95(first),
             'p95_inter_token_seconds':p95(gaps),'peak_gpu_bytes':peaks,'peak_reserved_bytes':peak_reserved,
-            'cross_device_kv_bytes':transfers,'dispatches':dispatches,'token_timestamps':timestamps}
+            'cross_device_kv_bytes':transfers,'dispatches':dispatches,'policy_calls':decisions,
+            'policy_seconds':policy_seconds,'dispatch_trace':dispatch_trace,'token_timestamps':timestamps}
 
 
 def measured_trace(models,devices,policy,jobs,role):

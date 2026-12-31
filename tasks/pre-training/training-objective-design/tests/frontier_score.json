@@ -1,0 +1,22 @@
+{
+  "direction": "minimize",
+  "unit": "nats/token",
+  "formula": "clip(100 * (raw - cutoff) / (best_raw - cutoff), 0, 150)",
+  "metric": {
+    "file": "reward.json",
+    "key": "reward",
+    "sign": -1
+  },
+  "best_raw": 4.2501733916512645,
+  "best_source": {
+    "trial_id": "training-objective-design-f83980e7-528",
+    "collection": "0f75991f (rsi-bench)",
+    "fixed_on": "2026-11-20"
+  },
+  "version": "FrontierRSI v1.2",
+  "baseline": 6.080782386625478,
+  "window": 0.3,
+  "reference_points": 100,
+  "cap": 150,
+  "cutoff": 6.071676273787521
+}
