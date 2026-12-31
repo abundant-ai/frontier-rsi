@@ -1,0 +1,23 @@
+{
+  "direction": "minimize",
+  "unit": "seconds per 24-request stream",
+  "formula": "clip(100 * (raw - cutoff) / (best_raw - cutoff), 0, 150)",
+  "metric": {
+    "file": "reward.json",
+    "key": "raw_score",
+    "sign": -1
+  },
+  "best_raw": 3.648617159299971,
+  "best_source": {
+    "trial_id": "frsi12-separated-prefill-and-decode-b45d785d-28",
+    "model": "openai/gpt-6.2-astra",
+    "note": "Trial IDs refer to the public v1.2 collection."
+  },
+  "version": "FrontierRSI v1.2",
+  "baseline": 18.308864119399992,
+  "window": 0.3,
+  "reference_points": 100,
+  "cap": 150,
+  "baseline_trial": "frsi12-separated-prefill-and-decode-b45d785d-56",
+  "cutoff": 5.212310227571388
+}

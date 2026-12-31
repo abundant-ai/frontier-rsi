@@ -1,0 +1,22 @@
+{
+  "direction": "minimize",
+  "unit": "ms (median full-sweep time)",
+  "formula": "clip(100 * (raw - cutoff) / (best_raw - cutoff), 0, 150)",
+  "metric": {
+    "file": "metrics.json",
+    "key": "suite_metric_ms",
+    "sign": 1
+  },
+  "best_raw": 51.023841857910156,
+  "best_source": {
+    "trial_id": "kernel-masked-attention-f47487a3-70",
+    "collection": "0f75991f (rsi-bench)",
+    "fixed_on": "2026-11-20"
+  },
+  "version": "FrontierRSI v1.2",
+  "baseline": null,
+  "window": 0.3,
+  "reference_points": 100,
+  "cap": 150,
+  "cutoff": 72.89120265415737
+}

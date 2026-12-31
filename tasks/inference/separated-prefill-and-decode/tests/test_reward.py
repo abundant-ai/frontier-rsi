@@ -41,7 +41,7 @@ def test_reward(task):
         'numeric_policy': module('numeric_policy', {'load': lambda *a: SimpleNamespace(source_sha256='a' * 64)}),
         'prefix_service': module('prefix_service', {'frozen': lambda *a, **k: (None, None)}),
         'branch_service': module('branch_service', {'workloads': noop, 'evaluate_branches': replay}),
-        'prefill_decode_service': module('prefill_decode_service', {'workload': lambda _tokenizer, seed, **_kwargs: (seed,), 'evaluate_pipeline': replay}),
+        'prefill_decode_service': module('prefill_decode_service', {'workload': lambda _tokenizer, seed, **_kwargs: (((seed,),0.,4),), 'evaluate_pipeline': replay}),
     }
     with TemporaryDirectory() as directory, patch.dict(sys.modules, replacements), patch.object(sys, 'argv',
             ['grade.py', '--candidate', str(task / 'environment/app/submission/candidate.py'),
