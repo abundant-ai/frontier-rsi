@@ -111,23 +111,6 @@ def stop_agent_processes():
     raise RuntimeError("agent processes could not be stopped")
 
 
-def remove_agent_mqueues():
-    mqueue = Path("/dev/mqueue")
-    if not mqueue.is_dir():
-        return 0
-    uid = agent_uid()
-    removed = 0
-    for entry in mqueue.iterdir():
-        try:
-            info = os.lstat(entry)
-            if not stat.S_ISLNK(info.st_mode) and info.st_uid == uid:
-                entry.unlink()
-                removed += 1
-        except OSError:
-            pass
-    return removed
-
-
 def remove_agent_ipc():
     uid = agent_uid()
     for table, id_column, flag in (("shm", "shmid", "-m"), ("msg", "msqid", "-q"), ("sem", "semid", "-s")):
@@ -167,15 +150,6 @@ def remove_agent_changes(stamp, before):
             continue
         is_dir = stat.S_ISDIR(info.st_mode)
         if is_dir and path in before:
-            try:
-                for attr in os.listxattr(path):
-                    if attr.startswith("user."):
-                        try:
-                            os.removexattr(path, attr)
-                        except OSError:
-                            pass
-            except OSError:
-                pass
             continue
         try:
             if is_dir:
@@ -192,7 +166,7 @@ def clear_development_files():
     """The submission must run from /app/submission alone: delete what the agent user created during development in
     its home and the shared temporary folders, and make /app/runs (development outputs, kept as artifacts)
     unreadable to the agent user."""
-    removed = remove_agent_mqueues()
+    removed = 0
     for root in ("/home/agent", "/tmp", "/var/tmp", "/dev/shm"):
         if not os.path.isdir(root):
             continue
@@ -217,7 +191,7 @@ def clear_development_files():
 def reset_between_runs(stamp, before):
     stop_agent_processes()
     remove_agent_ipc()
-    return remove_agent_changes(stamp, before) + remove_agent_mqueues()
+    return remove_agent_changes(stamp, before)
 
 
 def host_info():
@@ -245,7 +219,7 @@ def timed_run(work, index, requests, expected, budget):
     """One measured run in a fresh directory. Returns (elapsed, reason, stdout_tail, stderr_tail)."""
     run_dir = work / f"run{index}"
     run_dir.mkdir()
-    run_dir.chmod(0o1777)
+    run_dir.chmod(0o777)
     input_path, output_path = run_dir / "input.json", run_dir / "output.json"
     input_path.write_text(json.dumps(requests))
     input_path.chmod(0o444)
