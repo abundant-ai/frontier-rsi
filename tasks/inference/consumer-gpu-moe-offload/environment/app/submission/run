@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""Starting submission: llama-server with every expert tensor in CPU memory and the other layers on the GPU.
+
+Requests are answered one at a time, in arrival order. Tokens are returned when the request finishes.
+"""
+
+import argparse
+import sys
+
+sys.path.insert(0, "/opt/runtime")
+from protocol import LlamaServer  # noqa: E402
+
+SERVER_ARGS = [
+    "-ngl", "99",          # put every layer that fits on the GPU
+    "--cpu-moe",           # keep all expert weights in CPU memory
+    "-c", "4096",          # context size
+    "-fa", "on",           # flash attention
+    "-np", "1",            # one slot
+]
+
+
+def read_requests(stream):
+    while True:
+        line = stream.readline()
+        if not line:
+            return
+        parts = line.split()
+        if len(parts) != 4 or parts[0] != b"REQ":
+            raise SystemExit(f"bad request line: {line[:120]!r}")
+        rid, n, nbytes = int(parts[1]), int(parts[2]), int(parts[3])
+        data = b""
+        while len(data) < nbytes:
+            chunk = stream.read(nbytes - len(data))
+            if not chunk:
+                raise SystemExit("prompt ended early")
+            data += chunk
+        yield rid, n, data.decode("utf-8")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model", required=True)
+    args = parser.parse_args()
+    server = LlamaServer(args.model, SERVER_ARGS)
+    out = sys.stdout
+    out.write("READY\n")
+    out.flush()
+    try:
+        for rid, n, prompt in read_requests(sys.stdin.buffer):
+            tokens = server.greedy(prompt, n)
+            for tok in tokens[:n]:
+                out.write(f"TOK {rid} {tok}\n")
+            out.write(f"END {rid}\n")
+            out.flush()
+    finally:
+        server.close()
+
+
+if __name__ == "__main__":
+    main()

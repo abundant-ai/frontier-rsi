@@ -1,0 +1,24 @@
+{
+  "direction": "maximize",
+  "unit": "output tokens/s",
+  "formula": "clip(100 * (raw - cutoff) / (best_raw - cutoff), 0, 150)",
+  "metric": {
+    "file": "metrics.json",
+    "key": "output_tokens_per_second",
+    "sign": 1
+  },
+  "best_raw": null,
+  "best_source": {
+    "note": "to-be-calibrated: no reference trial has been run on this task yet. Fill in the best valid raw value once reference trials exist on the grading hardware."
+  },
+  "version": "proposed for FrontierRSI",
+  "baseline": null,
+  "baseline_source": {
+    "note": "to-be-calibrated: the baseline is the starting submission (/app/submission/run, llama.cpp v1.3.0 with --cpu-moe), measured on the grading hardware."
+  },
+  "window": 0.3,
+  "reference_points": 100,
+  "cap": 150,
+  "cutoff": null,
+  "calibration_status": "to-be-calibrated"
+}
