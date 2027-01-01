@@ -16,6 +16,9 @@ class PublicTasks(unittest.TestCase):
             with self.subTest(task=task.parent.name):
                 root = task.parent / "tests"
                 cfg = json.loads((root / "frontier_score.json").read_text())
+                if cfg.get("calibration_status") == "to-be-calibrated":
+                    self.assertIsNone(cfg["best_raw"])
+                    continue
                 scorer = runpy.run_path(str(root / "frontier_score.py"))
                 points = scorer["points"]
                 ref, base = cfg["best_raw"], cfg["baseline"]

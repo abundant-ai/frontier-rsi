@@ -1,0 +1,34 @@
+schema_version = "1.4"
+artifacts = ["/app/submission", "/app/runs"]
+
+[task]
+name = "abundant/consumer-gpu-moe-offload"
+description = "Maximize decode throughput of a 30B-A3B mixture-of-experts model on one 8 GB consumer GPU with CPU memory offload, at fixed output quality (32 requests, median of 3 runs)."
+
+[metadata]
+author_name = "Joseph Taylor"
+author_organization = "lvl X, Inc."
+category = "ml-research"
+tags = ["inference", "moe-offload", "consumer-gpu", "llama.cpp", "research-rediscovery"]
+reward_type = "continuous"
+verification_explanation = "FrontierRSI v1.2 uses a 30% window and a baseline floor where available. Valid results score linearly from 0 at the cutoff to 100 at the frozen reference, capped at 150. Invalid results score 0. See tests/frontier_score.json. The original grader output is preserved as reward_grader.json. This task is not calibrated yet: best_raw and baseline are null, so frontier_score.py records the raw metric and assigns 0 points until a reference and a baseline are measured."
+
+[agent]
+network_mode = "no-network"
+timeout_sec = 14400
+user = "agent"
+
+[verifier]
+network_mode = "no-network"
+timeout_sec = 9000
+user = "root"
+environment_mode = "shared"
+
+[environment]
+network_mode = "no-network"
+build_timeout_sec = 7200
+cpus = 16
+memory_mb = 65536
+storage_mb = 65536
+gpus = 1
+gpu_types = ["RTX 5070 Laptop 8 GB"]

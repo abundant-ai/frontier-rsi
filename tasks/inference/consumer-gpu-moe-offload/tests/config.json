@@ -1,0 +1,16 @@
+{
+  "request_count": 32,
+  "runs": 3,
+  "load_limit_seconds": 900,
+  "request_limit_seconds": 600,
+  "run_limit_seconds": 2400,
+  "total_limit_seconds": 2400,
+  "gpu_memory_limit_mb": 7680,
+  "request_agreement_threshold": 0.9,
+  "min_requests_agreeing": 28,
+  "mean_agreement_threshold": 0.9,
+  "model_sha256": "0d003f6662faee786ed5da3e31b29c978de5ae5d275c8794c606a7f3c01aa8f5",
+  "trusted_binaries_sha256": null,
+  "calibration_status": "to-be-calibrated",
+  "quality_thresholds_status": "provisional, to be confirmed during calibration"
+}
