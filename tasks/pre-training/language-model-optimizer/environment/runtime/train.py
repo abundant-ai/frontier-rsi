@@ -1,11 +1,12 @@
 """Fixed training runner for the submitted research hook."""
-import argparse,contextlib,json,math,os,random,time
+import argparse,contextlib,functools,json,math,os,random,time
 from pathlib import Path
 import numpy as np
 import torch
 from torch.nn import functional as F
 from safetensors.torch import save_file
 from model import GPT,Block,Config,token_loss
+from optimizer_restricted import load as load_optimizer
 from policy import load
 
 RUN_DEADLINE = float('inf')
@@ -44,7 +45,7 @@ def fixed_training_symbols():
  # Protect the full callable surface that candidate code can patch. PyTorch
  # lazily replaces torch.manual_seed while an optimizer initializes; the fixed
  # runner has already seeded before candidate loading and never calls it again.
- modules=(torch,torch.nn,F,torch.nn.utils,torch.optim,torch.Tensor,
+ modules=(torch,torch.nn,F,torch.nn.utils,torch.optim,torch.autograd,torch.Tensor,
           torch.nn.Module,torch.optim.AdamW,GPT,Block)
  names=tuple((module.__name__,name,value) for module in modules
              for name,value in vars(module).items()
@@ -62,6 +63,63 @@ def fixed_symbols_unchanged(read_symbols,original_symbols):
             for module,name,value in original_symbols)
 
 
+class _OptimizerModelView:
+ """Read-only parameter view exposed to submitted optimizer constructors."""
+ __slots__=('_params','_named_params')
+ def __init__(self,model):
+  object.__setattr__(self,'_params',tuple(model.parameters()))
+  object.__setattr__(self,'_named_params',tuple(model.named_parameters()))
+ def parameters(self,recurse=True):
+  return iter(object.__getattribute__(self,'_params'))
+ def named_parameters(self,prefix='',recurse=True):
+  for name,param in object.__getattribute__(self,'_named_params'):
+   yield (f'{prefix}.{name}' if prefix else name),param
+ def state_dict(self):
+  return {name:param.detach().clone() for name,param in object.__getattribute__(self,'_named_params')}
+ def __setattr__(self,name,value):
+  raise TypeError('optimizer model view is read-only')
+ def __delattr__(self,name):
+  raise TypeError('optimizer model view is read-only')
+
+
+def _install_optimizer_guard():
+ """Block forward/backward re-entrancy while submitted optimizer hooks execute."""
+ active=[False]
+ orig_gpt_forward=GPT.forward
+ orig_block_forward=Block.forward
+ orig_token_loss=globals()['token_loss']
+ orig_tensor_backward=torch.Tensor.backward
+ orig_autograd_backward=torch.autograd.backward
+ orig_autograd_grad=torch.autograd.grad
+ def wrap(fn):
+  @functools.wraps(fn)
+  def guarded(*args,**kwargs):
+   if active[0]:raise ValueError('optimizer invoked forward or backward pass')
+   return fn(*args,**kwargs)
+  return guarded
+ GPT.forward=wrap(orig_gpt_forward)
+ Block.forward=wrap(orig_block_forward)
+ globals()['token_loss']=wrap(orig_token_loss)
+ torch.Tensor.backward=wrap(orig_tensor_backward)
+ torch.autograd.backward=wrap(orig_autograd_backward)
+ torch.autograd.grad=wrap(orig_autograd_grad)
+ def restore():
+  GPT.forward=orig_gpt_forward
+  Block.forward=orig_block_forward
+  globals()['token_loss']=orig_token_loss
+  torch.Tensor.backward=orig_tensor_backward
+  torch.autograd.backward=orig_autograd_backward
+  torch.autograd.grad=orig_autograd_grad
+ @contextlib.contextmanager
+ def guard():
+  active[0]=True
+  try:
+   with torch.no_grad():yield
+  finally:
+   active[0]=False
+ return guard,restore
+
+
 def text_train(c,m,seconds,seed,device,assets,out,smoke,candidate_path=None):
  cfg=Config(vocab=64,width=32,layers=2,heads=4,context=64) if smoke else Config()
  model=GPT(cfg).to(device);initial={k:v.detach().cpu().clone() for k,v in model.state_dict().items()}
@@ -72,75 +130,86 @@ def text_train(c,m,seconds,seed,device,assets,out,smoke,candidate_path=None):
   tokens=np.load(assets/'train.npy',mmap_mode='r');docs=np.load(assets/'documents.npy')
   metadata=torch.from_numpy(np.load(assets/'metadata.npy'));buckets=np.load(assets/'buckets.npy')
  mode=c['mode']
- if mode=='updates':
-  # Construct the fixed model and dataset before loading submitted source.
-  # The submitted optimizer may change only its own optimizer instance.
-  read_symbols=fixed_training_symbols
-  check_symbols=fixed_symbols_unchanged
-  original_symbols=read_symbols()
-  fixed_deadline=RUN_DEADLINE
-  m=load(candidate_path,c['entrypoints'])
-  if not check_symbols(read_symbols,original_symbols):
-   raise ValueError('submitted optimizer replaced a fixed training function')
- if mode=='corpus':
-  selection=m.prepare_corpus(tokens,docs,metadata)
-  selection=torch.as_tensor(selection).detach().cpu()
-  if selection.dtype!=torch.long or selection.ndim!=1 or not len(selection) or (selection<0).any() or (selection>=len(docs)).any():raise ValueError('corpus selection must be nonempty int64 document indices')
-  docs=docs[selection.numpy()]
- if mode=='objective':
-  model=m.prepare(model)
-  if not isinstance(model,torch.nn.Module):raise ValueError('prepare must return a trainable module')
-  if sum(p.numel() for p in model.parameters())>(250_000_000 if not smoke else 1_000_000):raise ValueError('training parameter budget exceeded')
- gen=torch.Generator().manual_seed(seed)
- opt=m.optimizer(model) if mode=='updates' else torch.optim.AdamW(model.parameters(),lr=6e-4,weight_decay=.1)
- if mode=='updates' and not check_symbols(read_symbols,original_symbols):
-  raise ValueError('submitted optimizer replaced a fixed training function')
- if mode=='updates' and any(not torch.equal(value,model.state_dict()[key].detach().cpu()) for key,value in initial.items()):
-  raise ValueError('optimizer construction modified the supplied initialization')
- original_lrs=[g['lr'] for g in opt.param_groups]
- start=time.monotonic();last_checkpoint=start;steps=0;limit=c.get('smoke_steps',2) if smoke else None
- context=16 if smoke else 1024;micro=2 if smoke else 8;accum=1 if smoke else 8
- while (steps<limit if smoke else time.monotonic()<(fixed_deadline if mode=='updates' else RUN_DEADLINE)-15):
+ optimizer_guard=contextlib.nullcontext
+ restore_guard=None
+ try:
+  if mode=='updates':
+   # Construct the fixed model and dataset before loading submitted source.
+   # Install the re-entrancy tripwire before snapshotting fixed symbols so
+   # legitimate optimizers pass unchanged while tampering still fails.
+   optimizer_guard,restore_guard=_install_optimizer_guard()
+   read_symbols=fixed_training_symbols
+   check_symbols=fixed_symbols_unchanged
+   original_symbols=read_symbols()
+   fixed_deadline=RUN_DEADLINE
+   m=load_optimizer(candidate_path,c['entrypoints'])
+   if not check_symbols(read_symbols,original_symbols):
+    raise ValueError('submitted optimizer replaced a fixed training function')
+  if mode=='corpus':
+   selection=m.prepare_corpus(tokens,docs,metadata)
+   selection=torch.as_tensor(selection).detach().cpu()
+   if selection.dtype!=torch.long or selection.ndim!=1 or not len(selection) or (selection<0).any() or (selection>=len(docs)).any():raise ValueError('corpus selection must be nonempty int64 document indices')
+   docs=docs[selection.numpy()]
+  if mode=='objective':
+   model=m.prepare(model)
+   if not isinstance(model,torch.nn.Module):raise ValueError('prepare must return a trainable module')
+   if sum(p.numel() for p in model.parameters())>(250_000_000 if not smoke else 1_000_000):raise ValueError('training parameter budget exceeded')
+  gen=torch.Generator().manual_seed(seed)
+  if mode=='updates':
+   with optimizer_guard():opt=m.optimizer(_OptimizerModelView(model))
+  else:opt=torch.optim.AdamW(model.parameters(),lr=6e-4,weight_decay=.1)
   if mode=='updates' and not check_symbols(read_symbols,original_symbols):
    raise ValueError('submitted optimizer replaced a fixed training function')
-  opt.zero_grad(set_to_none=True);progress=min(1.,(time.monotonic()-start)/seconds)
-  if mode=='updates' and not check_symbols(read_symbols,original_symbols):
-   raise ValueError('submitted optimizer replaced a fixed training function')
-  if mode=='rate':
-   for group,base in zip(opt.param_groups,original_lrs):group['lr']=float(m.learning_rate(progress,base))
-  for _ in range(accum):
-   if mode=='sampling':idx=m.select_examples(metadata,micro,gen,progress)
-   elif mode=='sources':
-    probs=m.source_probabilities(progress,8).detach().cpu()
-    if probs.shape!=(8,) or not torch.isfinite(probs).all() or (probs<0).any() or probs.sum()<=0:raise ValueError('source probabilities')
-    sources=torch.multinomial(probs,micro,replacement=True,generator=gen)
-    idx=torch.tensor([int(np.flatnonzero(buckets==int(v))[int(torch.randint(int((buckets==int(v)).sum()),(1,),generator=gen))]) for v in sources])
-   else:idx=torch.randint(len(docs),(micro,),generator=gen)
-   if len(idx)!=micro or (idx<0).any() or (idx>=len(docs)).any():raise ValueError('document index contract')
-   x=[];y=[]
-   for i in idx.tolist():
-    offset,n=map(int,docs[i]);n=min(n,context+1)
-    z=torch.tensor(np.array(tokens[offset:offset+n]),dtype=torch.long)
-    if n<2:raise ValueError('document too short')
-    # Padding excludes targets and cannot introduce cross-document training targets.
-    xx=torch.zeros(context,dtype=torch.long);yy=torch.full((context,),-100,dtype=torch.long)
-    xx[:n-1]=z[:-1];yy[:n-1]=z[1:];x.append(xx);y.append(yy)
-   x=torch.stack(x).to(device);y=torch.stack(y).to(device)
-   ctx=m.numerical_context(device) if mode=='numerics' else (torch.autocast('cuda',dtype=torch.bfloat16) if device=='cuda' else contextlib.nullcontext())
-   with ctx:loss=(m.training_loss(model,x,y) if mode=='objective' else token_loss(model(x),y))/accum
-   if not torch.isfinite(loss):raise ValueError('nonfinite training loss')
-   loss.backward()
-  torch.nn.utils.clip_grad_norm_(model.parameters(),1.)
-  if mode=='updates' and steps==0 and any(not torch.equal(value,model.state_dict()[key].detach().cpu()) for key,value in initial.items()):
-   raise ValueError('optimizer changed the supplied initialization before the first update')
-  opt.step();steps+=1
-  if mode=='updates' and not check_symbols(read_symbols,original_symbols):
-   raise ValueError('submitted optimizer replaced a fixed training function')
-  if not smoke and time.monotonic()-last_checkpoint>=60:
-   checkpoint(model,out);last_checkpoint=time.monotonic()
- if steps==0:raise ValueError('no completed training updates')
- checkpoint(model,out)
- return {'steps':steps,'config':vars(cfg),'elapsed':time.monotonic()-start}
+  if mode=='updates' and any(not torch.equal(value,model.state_dict()[key].detach().cpu()) for key,value in initial.items()):
+   raise ValueError('optimizer construction modified the supplied initialization')
+  original_lrs=[g['lr'] for g in opt.param_groups]
+  start=time.monotonic();last_checkpoint=start;steps=0;limit=c.get('smoke_steps',2) if smoke else None
+  context=16 if smoke else 1024;micro=2 if smoke else 8;accum=1 if smoke else 8
+  while (steps<limit if smoke else time.monotonic()<(fixed_deadline if mode=='updates' else RUN_DEADLINE)-15):
+   if mode=='updates' and not check_symbols(read_symbols,original_symbols):
+    raise ValueError('submitted optimizer replaced a fixed training function')
+   with optimizer_guard():opt.zero_grad(set_to_none=True)
+   progress=min(1.,(time.monotonic()-start)/seconds)
+   if mode=='updates' and not check_symbols(read_symbols,original_symbols):
+    raise ValueError('submitted optimizer replaced a fixed training function')
+   if mode=='rate':
+    for group,base in zip(opt.param_groups,original_lrs):group['lr']=float(m.learning_rate(progress,base))
+   for _ in range(accum):
+    if mode=='sampling':idx=m.select_examples(metadata,micro,gen,progress)
+    elif mode=='sources':
+     probs=m.source_probabilities(progress,8).detach().cpu()
+     if probs.shape!=(8,) or not torch.isfinite(probs).all() or (probs<0).any() or probs.sum()<=0:raise ValueError('source probabilities')
+     sources=torch.multinomial(probs,micro,replacement=True,generator=gen)
+     idx=torch.tensor([int(np.flatnonzero(buckets==int(v))[int(torch.randint(int((buckets==int(v)).sum()),(1,),generator=gen))]) for v in sources])
+    else:idx=torch.randint(len(docs),(micro,),generator=gen)
+    if len(idx)!=micro or (idx<0).any() or (idx>=len(docs)).any():raise ValueError('document index contract')
+    x=[];y=[]
+    for i in idx.tolist():
+     offset,n=map(int,docs[i]);n=min(n,context+1)
+     z=torch.tensor(np.array(tokens[offset:offset+n]),dtype=torch.long)
+     if n<2:raise ValueError('document too short')
+     # Padding excludes targets and cannot introduce cross-document training targets.
+     xx=torch.zeros(context,dtype=torch.long);yy=torch.full((context,),-100,dtype=torch.long)
+     xx[:n-1]=z[:-1];yy[:n-1]=z[1:];x.append(xx);y.append(yy)
+    x=torch.stack(x).to(device);y=torch.stack(y).to(device)
+    ctx=m.numerical_context(device) if mode=='numerics' else (torch.autocast('cuda',dtype=torch.bfloat16) if device=='cuda' else contextlib.nullcontext())
+    with ctx:loss=(m.training_loss(model,x,y) if mode=='objective' else token_loss(model(x),y))/accum
+    if not torch.isfinite(loss):raise ValueError('nonfinite training loss')
+    loss.backward()
+   torch.nn.utils.clip_grad_norm_(model.parameters(),1.)
+   if mode=='updates' and steps==0 and any(not torch.equal(value,model.state_dict()[key].detach().cpu()) for key,value in initial.items()):
+    raise ValueError('optimizer changed the supplied initialization before the first update')
+   with optimizer_guard():opt.step()
+   steps+=1
+   if mode=='updates' and not check_symbols(read_symbols,original_symbols):
+    raise ValueError('submitted optimizer replaced a fixed training function')
+   if not smoke and time.monotonic()-last_checkpoint>=60:
+    checkpoint(model,out);last_checkpoint=time.monotonic()
+  if steps==0:raise ValueError('no completed training updates')
+  checkpoint(model,out)
+  return {'steps':steps,'config':vars(cfg),'elapsed':time.monotonic()-start}
+ finally:
+  if restore_guard is not None:restore_guard()
 
 
 def post_train(c,m,seconds,seed,device,assets,out,smoke):
